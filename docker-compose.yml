@@ -1,0 +1,18 @@
+services:
+  clicsante-monitor:
+    build: .
+    container_name: clicsante-monitor
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=${CLICSANTE_TIMEZONE:-America/Toronto}
+      - STATE_FILE=/data/state.json
+    volumes:
+      - ./data:/data
+      - ./targets.local.json:/app/targets.local.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

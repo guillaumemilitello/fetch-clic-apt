@@ -1,0 +1,15 @@
+[
+  {
+    "label": "Example Clinic - Service A",
+    "booking_url": "https://clients3.clicsante.ca/1234/take-appt?portalPlace=5678&portalEst=999999",
+    "months_ahead": 3
+  },
+  {
+    "label": "Example Clinic - Service B (explicit IDs)",
+    "establishment_id": 1234,
+    "service_id": 888888,
+    "places": [5678],
+    "timezone": "America/Toronto",
+    "months_ahead": 2
+  }
+]

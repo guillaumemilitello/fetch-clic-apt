@@ -1,0 +1,15 @@
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+*.local.json
+targets.json
+state.json
+data/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log

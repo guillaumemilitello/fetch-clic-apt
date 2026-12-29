@@ -1,0 +1,415 @@
+"""Tests for API client error handling, monitoring logic, state, and email notifier."""
+
+from __future__ import annotations
+
+import sys
+from datetime import date, datetime, time, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from clicsante_monitor.client import AuthError, ClicSanteClient, RateLimitError
+from clicsante_monitor.config import AppConfig, SmtpConfig, TargetConfig
+from clicsante_monitor.monitor import (
+    adjust_delay_for_quiet_hours,
+    check_target,
+    format_result,
+    is_in_quiet_hours,
+    month_windows,
+    run_once,
+    run_watch,
+)
+from clicsante_monitor.notifier import AvailabilityEvent, EmailNotifier
+from clicsante_monitor.state import StateStore
+
+
+class FakeResponse:
+    def __init__(self, status_code: int, payload: Any = None, headers: dict[str, str] | None = None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+        self.content = b"" if payload is None else b"{}"
+
+    def json(self) -> Any:
+        return self._payload
+
+
+class FakeClient(ClicSanteClient):
+    def __init__(self, schedules: dict[str, dict[str, list[str]]], first_slot: dict[str, Any] | None = None) -> None:
+        super().__init__()
+        self._schedules = schedules
+        self._first_slot = first_slot
+
+    def get_establishment(self, establishment_id: int) -> dict[str, Any]:
+        return {"id": establishment_id, "name": "Example Clinic"}
+
+    def get_places(self, establishment_id: int) -> list[dict[str, Any]]:
+        return [{"id": 5678, "name_en": "Main Site"}]
+
+    def get_services(self, establishment_id: int) -> list[dict[str, Any]]:
+        return [{"id": 999999, "name_en": "Example Service"}]
+
+    def get_first_availability(
+        self,
+        establishment_id: int,
+        service_id: int,
+        places: tuple[int, ...],
+        timezone: str,
+        *,
+        gap_mode: bool = False,
+    ) -> dict[str, Any] | None:
+        return self._first_slot
+
+    def get_public_schedule(
+        self,
+        establishment_id: int,
+        service_id: int,
+        date_start: date,
+        date_stop: date,
+        timezone: str,
+        *,
+        gap_mode: bool = False,
+    ) -> dict[str, list[str]]:
+        return self._schedules.get(
+            date_start.isoformat(),
+            {
+                "availabilities": [],
+                "daysComplete": [],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            },
+        )
+
+
+def test_month_windows_crosses_year_boundary() -> None:
+    windows = month_windows(date(2026, 12, 29), 3)
+    assert windows == [
+        (date(2026, 12, 1), date(2027, 1, 1)),
+        (date(2027, 1, 1), date(2027, 2, 1)),
+        (date(2027, 2, 1), date(2027, 3, 1)),
+    ]
+
+
+def test_upcoming_and_full_displayed_without_sending_alert(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, places=(5678,), months_ahead=2)
+    client = FakeClient(
+        schedules={
+            "2026-12-01": {
+                "availabilities": [],
+                "daysComplete": ["2026-12-30"],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            },
+            "2027-01-01": {
+                "availabilities": [],
+                "daysComplete": [],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            },
+            "2027-02-01": {
+                "availabilities": [],
+                "daysComplete": [],
+                "upcomingAvailabilities": ["2027-02-14"],
+                "pastAvailabilities": [],
+            },
+        },
+        first_slot={"start": "2027-02-14T13:00:00+00:00", "place": 5678},
+    )
+    config = AppConfig(targets=(target,), state_file=tmp_path / "state.json")
+    state = StateStore(config.state_file)
+    notifier = MagicMock()
+    lines: list[str] = []
+
+    results, events = run_once(
+        config,
+        client,
+        state,
+        notifier,
+        output=lines.append,
+        today=date(2026, 12, 29),
+    )
+
+    assert len(results) == 1
+    assert results[0].available_dates == ()
+    assert results[0].upcoming_dates == ("2027-02-14",)
+    assert results[0].full_dates == ("2026-12-30",)
+    assert results[0].months_checked == ("2026-12", "2027-01", "2027-02")
+    assert events == []
+    notifier.send_availability.assert_not_called()
+
+    rendered = "\n".join(lines)
+    assert "Available:      none" in rendered
+    assert "Upcoming:       2027-02-14" in rendered
+    assert "Full:           2026-12-30" in rendered
+
+
+def test_available_dates_trigger_deduplicated_alerts(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, places=(5678,), months_ahead=1)
+    config = AppConfig(targets=(target,), state_file=tmp_path / "state.json")
+    state = StateStore(config.state_file)
+    notifier = MagicMock()
+
+    client1 = FakeClient(
+        schedules={
+            "2027-01-01": {
+                "availabilities": ["2027-01-10"],
+                "daysComplete": [],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            }
+        }
+    )
+    _, events1 = run_once(config, client1, state, notifier, today=date(2027, 1, 1))
+    assert len(events1) == 1
+    assert events1[0].new_dates == ("2027-01-10",)
+    assert notifier.send_availability.call_count == 1
+
+    # Same date again -> no duplicate email
+    _, events2 = run_once(config, client1, state, notifier, today=date(2027, 1, 1))
+    assert events2 == []
+    assert notifier.send_availability.call_count == 1
+
+    # A new date appears -> email fires with only the new date in new_dates
+    client2 = FakeClient(
+        schedules={
+            "2027-01-01": {
+                "availabilities": ["2027-01-10", "2027-01-12"],
+                "daysComplete": [],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            }
+        }
+    )
+    _, events3 = run_once(config, client2, state, notifier, today=date(2027, 1, 1))
+    assert len(events3) == 1
+    assert events3[0].new_dates == ("2027-01-12",)
+    assert events3[0].all_available_dates == ("2027-01-10", "2027-01-12")
+    assert notifier.send_availability.call_count == 2
+
+
+def test_client_error_mapping() -> None:
+    session = MagicMock()
+    client = ClicSanteClient(session=session)
+
+    session.get.return_value = FakeResponse(401)
+    with pytest.raises(AuthError):
+        client.get_establishment(1234)
+
+    session.get.return_value = FakeResponse(429, headers={"Retry-After": "120"})
+    with pytest.raises(RateLimitError) as exc_info:
+        client.get_establishment(1234)
+    assert exc_info.value.retry_after == 120
+
+
+def test_client_omits_filter_params_by_default() -> None:
+    session = MagicMock()
+    session.get.return_value = FakeResponse(
+        200,
+        {
+            "availabilities": [],
+            "daysComplete": ["2027-01-05"],
+            "upcomingAvailabilities": [],
+            "pastAvailabilities": [],
+        },
+    )
+    client = ClicSanteClient(session=session)
+    client.get_public_schedule(1234, 999999, date(2027, 1, 1), date(2027, 2, 1), "America/Toronto")
+    params = session.get.call_args.kwargs["params"]
+    assert "filter1" not in params
+    assert "filter2" not in params
+    assert "filter3" not in params
+
+    session.get.return_value = FakeResponse(200, None)
+    client.get_first_availability(1234, 999999, (5678,), "America/Toronto")
+    first_params = session.get.call_args.kwargs["params"]
+    assert "filter1" not in first_params
+    assert "filter2" not in first_params
+    assert "filter3" not in first_params
+
+
+def test_email_notifier_starttls_and_ssl() -> None:
+    event = AvailabilityEvent(
+        target_label="Example Clinic — Example Service",
+        establishment_name="Example Clinic",
+        service_name="Example Service",
+        new_dates=("2027-01-10",),
+        all_available_dates=("2027-01-10", "2027-01-12"),
+        booking_url="https://clients3.clicsante.ca/1234/take-appt?portalEst=999999",
+    )
+
+    smtp_tls = SmtpConfig(
+        host="smtp-mail.outlook.com",
+        port=587,
+        use_tls=True,
+        username="sender@outlook.com",
+        password="secret",
+        email_from="sender@outlook.com",
+        email_to=("a@example.com", "b@example.com"),
+    )
+    with patch("clicsante_monitor.notifier.smtplib.SMTP") as mock_smtp_cls:
+        smtp_instance = mock_smtp_cls.return_value.__enter__.return_value
+        EmailNotifier(smtp_tls).send_availability(event)
+        smtp_instance.starttls.assert_called_once()
+        smtp_instance.login.assert_called_once_with("sender@outlook.com", "secret")
+        sent_msg = smtp_instance.send_message.call_args.args[0]
+        assert "2027-01-10" in sent_msg["Subject"]
+        assert sent_msg["To"] == "a@example.com, b@example.com"
+        plain_part = sent_msg.get_body(preferencelist=("plain",)).get_content()
+        html_part = sent_msg.get_body(preferencelist=("html",)).get_content()
+        assert "portalEst=999999" in plain_part
+        assert "Open Booking Page" in html_part
+        assert "2027-01-12" in html_part
+
+    smtp_ssl = SmtpConfig(
+        host="smtp.example.com",
+        port=465,
+        use_tls=True,
+        username="sender@outlook.com",
+        password="secret",
+        email_from="sender@outlook.com",
+        email_to=("a@example.com",),
+    )
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    sample_result = check_target(
+        FakeClient(
+            schedules={
+                "2027-01-01": {
+                    "availabilities": [],
+                    "daysComplete": ["2027-01-06"],
+                    "upcomingAvailabilities": ["2027-01-20"],
+                    "pastAvailabilities": [],
+                }
+            },
+            first_slot={"start": "2027-01-20T14:00:00+00:00", "place": 5678},
+        ),
+        target,
+        today=date(2027, 1, 1),
+    )
+    with patch("clicsante_monitor.notifier.smtplib.SMTP_SSL") as mock_ssl_cls:
+        ssl_instance = mock_ssl_cls.return_value.__enter__.return_value
+        EmailNotifier(smtp_ssl).send_test(
+            sample_snapshot=format_result(sample_result),
+            results=[sample_result],
+        )
+        ssl_instance.login.assert_called_once_with("sender@outlook.com", "secret")
+        sent_test = ssl_instance.send_message.call_args.args[0]
+        plain_test = sent_test.get_body(preferencelist=("plain",)).get_content()
+        html_test = sent_test.get_body(preferencelist=("html",)).get_content()
+        assert "2027-01-20" in plain_test
+        assert "NO SLOTS YET" in html_test
+        assert "2027-01-20" in html_test
+        assert "2027-01-06" in html_test
+        assert "Example Clinic" in html_test
+
+
+def test_email_notifier_requires_password_when_username_set() -> None:
+    smtp_missing_pw = SmtpConfig(
+        host="smtp-mail.outlook.com",
+        port=587,
+        use_tls=True,
+        username="sender@outlook.com",
+        password="",
+        email_from="sender@outlook.com",
+        email_to=("dest@example.com",),
+    )
+    with pytest.raises(RuntimeError, match="SMTP_PASSWORD is empty"):
+        EmailNotifier(smtp_missing_pw).send_test()
+
+
+def test_format_result_includes_all_buckets() -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    client = FakeClient(
+        schedules={
+            "2027-01-01": {
+                "availabilities": ["2027-01-05"],
+                "daysComplete": ["2027-01-06"],
+                "upcomingAvailabilities": ["2027-01-20"],
+                "pastAvailabilities": [],
+            }
+        },
+        first_slot={"start": "2027-01-05T14:00:00+00:00", "place": 5678},
+    )
+    result = check_target(client, target, today=date(2027, 1, 1))
+    text = format_result(result)
+    assert "Available:      2027-01-05" in text
+    assert "Upcoming:       2027-01-20" in text
+    assert "Full:           2027-01-06" in text
+    assert "Earliest slot:  2027-01-05T14:00:00+00:00" in text
+
+
+def test_quiet_hours_logic_and_deferral() -> None:
+    start, end = time(2, 0), time(5, 0)
+    assert is_in_quiet_hours(time(2, 0), start, end) is True
+    assert is_in_quiet_hours(time(3, 30), start, end) is True
+    assert is_in_quiet_hours(time(4, 59), start, end) is True
+    assert is_in_quiet_hours(time(5, 0), start, end) is False
+    assert is_in_quiet_hours(time(1, 59), start, end) is False
+
+    # Overnight window crossing midnight
+    assert is_in_quiet_hours(time(23, 30), time(23, 0), time(6, 0)) is True
+    assert is_in_quiet_hours(time(5, 30), time(23, 0), time(6, 0)) is True
+    assert is_in_quiet_hours(time(12, 0), time(23, 0), time(6, 0)) is False
+
+    # At 01:50 with a 20m delay (would land at 02:10), defer until 05:00 (3h10m = 11400s)
+    now = datetime(2027, 1, 10, 1, 50, tzinfo=timezone.utc)
+    deferred = adjust_delay_for_quiet_hours(now, 1200, start, end, jitter_seconds=0)
+    assert deferred == 11400.0
+
+    # At 03:00 inside quiet hours, sleep until 05:00 (2h = 7200s)
+    inside = datetime(2027, 1, 10, 3, 0, tzinfo=timezone.utc)
+    assert adjust_delay_for_quiet_hours(inside, 0, start, end, jitter_seconds=0) == 7200.0
+
+    # At 10:00 outside quiet hours, delay unchanged
+    daytime = datetime(2027, 1, 10, 10, 0, tzinfo=timezone.utc)
+    assert adjust_delay_for_quiet_hours(daytime, 1200, start, end, jitter_seconds=0) == 1200
+
+
+def test_run_watch_skips_fetch_during_quiet_hours(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    config = AppConfig(
+        targets=(target,),
+        poll_interval_seconds=1200,
+        poll_jitter_seconds=0,
+        timezone="UTC",
+        quiet_hours_start=time(2, 0),
+        quiet_hours_end=time(5, 0),
+        state_file=tmp_path / "state.json",
+    )
+    client = MagicMock(spec=ClicSanteClient)
+    client.get_establishment.return_value = {"name": "Example Clinic"}
+    client.get_places.return_value = [{"id": 5678}]
+    client.get_services.return_value = [{"id": 999999, "name_en": "Example Service"}]
+    client.get_first_availability.return_value = None
+    client.get_public_schedule.return_value = {
+        "availabilities": [],
+        "daysComplete": [],
+        "upcomingAvailabilities": [],
+        "pastAvailabilities": [],
+    }
+    state = StateStore(config.state_file)
+    times = iter(
+        [
+            datetime(2027, 1, 10, 2, 30, tzinfo=timezone.utc),  # inside quiet hours -> sleep
+            datetime(2027, 1, 10, 5, 0, tzinfo=timezone.utc),   # outside quiet hours -> fetch
+        ]
+    )
+    slept: list[float] = []
+    logs: list[str] = []
+
+    run_watch(
+        config,
+        client,
+        state,
+        output=logs.append,
+        sleep_fn=slept.append,
+        max_cycles=1,
+        now_fn=lambda: next(times),
+    )
+
+    assert slept == [9000.0]  # 02:30 -> 05:00
+    assert client.get_public_schedule.call_count == 1
+    assert any("Quiet hours active" in line for line in logs)
