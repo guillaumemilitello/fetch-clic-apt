@@ -53,7 +53,18 @@ Verify your SMTP setup (includes a live appointment snapshot in the test email):
 .venv\Scripts\python.exe check_availabilities.py --watch
 ```
 
-Watch mode enforces a polite floor of `300s` (5 minutes), defaults to `1200s` (20 minutes) with `±60s` random jitter, supports optional quiet hours (`QUIET_HOURS_START=02:00`, `QUIET_HOURS_END=05:00` in `CLICSANTE_TIMEZONE`), and applies exponential backoff on HTTP `429` or transient errors.
+Watch mode enforces a polite floor of `300s` (5 minutes), defaults to `1200s` (20 minutes) with `±60s` random jitter, supports optional quiet hours (`QUIET_HOURS_START=02:00`, `QUIET_HOURS_END=05:00` in `CLICSANTE_TIMEZONE`), supports an optional scheduled daily summary email (`DAILY_EMAIL_TIME=19:00`, `DAILY_EMAIL_DAYS=mon,tue,wed,thu,fri`), and applies exponential backoff on HTTP `429` or transient errors.
+
+---
+
+## GitHub Actions (Auto-Build & Push to GHCR)
+
+Included workflow: `.github/workflows/docker-publish.yml`.
+
+- Runs `pytest` on every push and pull request to `main`.
+- On pushes to `main` (and `v*` tags), builds and pushes a multi-arch (`linux/amd64`, `linux/arm64`) Alpine image to **GitHub Container Registry** (`ghcr.io/<owner>/<repo>:latest`) using the built-in `GITHUB_TOKEN` (zero extra secrets required).
+- `.dockerignore` ensures `.env`, `targets.local.json`, `state.json`, and `data/` are never included in the image.
+- On your Synology NAS, you can either build locally (`build: .`) or swap to `image: ghcr.io/<owner>/<repo>:latest` in `docker-compose.yml` (if the repo is private, log in via **Container Manager → Registry** using a GitHub PAT with `read:packages`).
 
 ### Monitoring multiple clinics/services
 

@@ -17,6 +17,7 @@ from clicsante_monitor.config import (
     load_config,
     parse_booking_url,
     parse_time_hhmm,
+    parse_weekdays,
     redact,
 )
 
@@ -164,3 +165,24 @@ def test_parse_quiet_hours_validation() -> None:
     assert cfg.quiet_hours_start == time(2, 0)
     assert cfg.quiet_hours_end == time(5, 0)
     assert cfg.poll_interval_seconds == 1200
+
+
+def test_parse_weekdays_and_daily_email_config() -> None:
+    assert parse_weekdays("mon,tue,wed,thu,fri") == (0, 1, 2, 3, 4)
+    assert parse_weekdays("weekdays") == (0, 1, 2, 3, 4)
+    assert parse_weekdays("weekends") == (5, 6)
+    assert parse_weekdays("all") == (0, 1, 2, 3, 4, 5, 6)
+    assert parse_weekdays("") == (0, 1, 2, 3, 4)
+    with pytest.raises(ConfigError):
+        parse_weekdays("funday")
+
+    cfg = load_config(
+        environ={
+            "CLICSANTE_ESTABLISHMENT_ID": "1234",
+            "CLICSANTE_SERVICE_ID": "999",
+            "DAILY_EMAIL_TIME": "19:00",
+            "DAILY_EMAIL_DAYS": "mon,wed,fri",
+        }
+    )
+    assert cfg.daily_email_time == time(19, 0)
+    assert cfg.daily_email_days == (0, 2, 4)

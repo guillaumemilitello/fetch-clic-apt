@@ -22,6 +22,26 @@ DEFAULT_MONTHS_AHEAD = 3
 _TAKE_APPT_PATH_RE = re.compile(r"^/(?P<establishment_id>\d+)/take-appt/?$")
 _EXPIRING_QUERY_PARAMS = {"searchid"}
 _TIME_HHMM_RE = re.compile(r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})$")
+_WEEKDAY_MAP = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tues": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
+DEFAULT_DAILY_EMAIL_DAYS = (0, 1, 2, 3, 4)  # Monday-Friday
 
 
 class ConfigError(ValueError):
@@ -93,6 +113,32 @@ def parse_time_hhmm(raw: str | None, name: str) -> time | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ConfigError(f"{name} is out of range (00:00-23:59), got {raw!r}.")
     return time(hour=hour, minute=minute)
+
+
+def parse_weekdays(raw: str | None, name: str = "DAILY_EMAIL_DAYS") -> tuple[int, ...]:
+    """Parse comma-separated weekdays (mon..sun, weekdays, weekends, all) into 0..6 ints."""
+    if not raw or not raw.strip():
+        return DEFAULT_DAILY_EMAIL_DAYS
+    days: list[int] = []
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token == "weekdays":
+            days.extend((0, 1, 2, 3, 4))
+        elif token == "weekends":
+            days.extend((5, 6))
+        elif token == "all":
+            days.extend((0, 1, 2, 3, 4, 5, 6))
+        elif token in _WEEKDAY_MAP:
+            days.append(_WEEKDAY_MAP[token])
+        else:
+            raise ConfigError(
+                f"{name} contains invalid day {part!r}. Use mon..sun, weekdays, weekends, or all."
+            )
+    if not days:
+        raise ConfigError(f"{name} must contain at least one day.")
+    return tuple(sorted(set(days)))
 
 
 @dataclass(frozen=True)
@@ -238,6 +284,8 @@ class AppConfig:
     timezone: str = DEFAULT_TIMEZONE
     quiet_hours_start: time | None = None
     quiet_hours_end: time | None = None
+    daily_email_time: time | None = None
+    daily_email_days: tuple[int, ...] = DEFAULT_DAILY_EMAIL_DAYS
     state_file: Path = Path("state.json")
     smtp: SmtpConfig = field(default_factory=SmtpConfig)
 
@@ -457,6 +505,9 @@ def load_config(
     if quiet_start is not None and quiet_start == quiet_end:
         raise ConfigError("QUIET_HOURS_START and QUIET_HOURS_END cannot be identical.")
 
+    daily_email_time = parse_time_hhmm(values.get("DAILY_EMAIL_TIME"), "DAILY_EMAIL_TIME")
+    daily_email_days = parse_weekdays(values.get("DAILY_EMAIL_DAYS"), "DAILY_EMAIL_DAYS")
+
     smtp = SmtpConfig(
         host=(values.get("SMTP_HOST") or "").strip(),
         port=_parse_int(values.get("SMTP_PORT"), "SMTP_PORT", 587),
@@ -480,6 +531,8 @@ def load_config(
         timezone=default_timezone,
         quiet_hours_start=quiet_start,
         quiet_hours_end=quiet_end,
+        daily_email_time=daily_email_time,
+        daily_email_days=daily_email_days,
         state_file=state_file,
         smtp=smtp,
     )

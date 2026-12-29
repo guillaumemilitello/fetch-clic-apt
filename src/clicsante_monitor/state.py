@@ -55,6 +55,22 @@ class StateStore:
         }
         return new_dates
 
+    def get_last_daily_email_date(self) -> str | None:
+        """Return the ISO date (YYYY-MM-DD) when the last daily summary was sent."""
+        meta = self._data.get("__meta__")
+        if not isinstance(meta, dict):
+            return None
+        value = meta.get("last_daily_email_date")
+        return str(value) if value else None
+
+    def set_last_daily_email_date(self, day_iso: str) -> None:
+        """Record the ISO date (YYYY-MM-DD) when a daily summary was sent."""
+        meta = self._data.get("__meta__")
+        if not isinstance(meta, dict):
+            meta = {}
+            self._data["__meta__"] = meta
+        meta["last_daily_email_date"] = day_iso
+
     def save(self) -> None:
         """Atomically persist state to disk."""
         self.path.parent.mkdir(parents=True, exist_ok=True)

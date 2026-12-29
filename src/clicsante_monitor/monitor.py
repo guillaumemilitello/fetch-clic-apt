@@ -168,6 +168,22 @@ def is_in_quiet_hours(current: dt_time, start: dt_time, end: dt_time) -> bool:
     return current >= start or current < end
 
 
+def should_send_daily_email(
+    now: datetime,
+    daily_time: dt_time | None,
+    daily_days: tuple[int, ...],
+    last_sent_date: str | None,
+) -> bool:
+    """Return True if the scheduled daily summary email is due right now."""
+    if daily_time is None or not daily_days:
+        return False
+    if now.weekday() not in daily_days:
+        return False
+    if now.time() < daily_time:
+        return False
+    return last_sent_date != now.date().isoformat()
+
+
 def adjust_delay_for_quiet_hours(
     now: datetime,
     delay_seconds: float,
@@ -296,9 +312,15 @@ def run_watch(
         if config.quiet_hours_start and config.quiet_hours_end
         else ""
     )
+    daily_desc = (
+        f", daily={config.daily_email_time.strftime('%H:%M')} "
+        f"({','.join(str(d) for d in config.daily_email_days)})"
+        if config.daily_email_time
+        else ""
+    )
     output(
         f"Starting Clic Santé monitor for {len(config.targets)} target(s) "
-        f"(interval={base_interval}s, jitter=±{config.poll_jitter_seconds}s{quiet_desc})."
+        f"(interval={base_interval}s, jitter=±{config.poll_jitter_seconds}s{quiet_desc}{daily_desc})."
     )
 
     try:
@@ -333,8 +355,22 @@ def run_watch(
             delay = max(delay, MIN_POLL_INTERVAL_SECONDS)
 
             try:
-                run_once(config, client, state, notifier, output=output)
+                results, _ = run_once(config, client, state, notifier, output=output)
                 consecutive_errors = 0
+                if notifier is not None:
+                    check_now = get_now()
+                    if should_send_daily_email(
+                        check_now,
+                        config.daily_email_time,
+                        config.daily_email_days,
+                        state.get_last_daily_email_date(),
+                    ):
+                        plain_snapshot = "\n\n".join(format_result(r) for r in results)
+                        sent_at = check_now.isoformat(timespec="seconds")
+                        notifier.send_daily_summary(results, plain_snapshot, sent_at)
+                        state.set_last_daily_email_date(check_now.date().isoformat())
+                        state.save()
+                        output(f"  -> Daily summary email sent ({check_now.date().isoformat()}).")
             except RateLimitError as exc:
                 consecutive_errors += 1
                 backoff = min(base_interval * (2**consecutive_errors), 3600)

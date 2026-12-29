@@ -39,6 +39,14 @@ class Notifier(Protocol):
     ) -> None:
         """Send a test notification to confirm configuration."""
 
+    def send_daily_summary(
+        self,
+        results: Sequence[Any],
+        plain_snapshot: str,
+        sent_at: str,
+    ) -> None:
+        """Send a scheduled daily status email across all monitored schedules."""
+
 
 def _format_local_slot(raw: str | None, timezone_name: str) -> str:
     if not raw:
@@ -324,6 +332,45 @@ class EmailNotifier:
             footer=(
                 "During normal polling, alerts are sent only when genuinely bookable "
                 "dates appear (never for upcoming or full dates)."
+            ),
+        )
+        self._send(self._build_message(subject, "\n".join(plain_lines), html_body))
+
+    def send_daily_summary(
+        self,
+        results: Sequence[Any],
+        plain_snapshot: str,
+        sent_at: str,
+    ) -> None:
+        """Send a scheduled daily status email across all monitored schedules."""
+        available_count = sum(1 for r in results if r.available_dates)
+        day_label = sent_at[:10]
+        if available_count:
+            subject = f"[Clic Santé] Daily summary ({day_label}) — {available_count} with slots!"
+            accent = "#0f766e"
+        else:
+            subject = f"[Clic Santé] Daily summary ({day_label}) — No slots yet"
+            accent = "#1e3a5f"
+
+        plain_lines = [
+            f"Daily Clic Santé monitor summary ({sent_at}).",
+            "",
+            plain_snapshot,
+        ]
+        intro = (
+            '<p style="margin:0 0 16px;font-size:14px;color:#374151;line-height:1.5;">'
+            f"Scheduled status check across <strong>{len(results)}</strong> "
+            f"monitored schedule(s) at {html.escape(sent_at)}.</p>"
+        )
+        content_html = intro + _build_snapshot_cards_html(results)
+        html_body = _wrap_html_email(
+            title="Clic Santé — Daily Summary",
+            subtitle=day_label,
+            accent=accent,
+            content_html=content_html,
+            footer=(
+                "You receive this scheduled summary so you know the monitor is running. "
+                "Immediate alerts still fire whenever new bookable dates appear."
             ),
         )
         self._send(self._build_message(subject, "\n".join(plain_lines), html_body))

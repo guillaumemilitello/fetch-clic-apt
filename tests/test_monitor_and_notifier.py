@@ -22,6 +22,7 @@ from clicsante_monitor.monitor import (
     month_windows,
     run_once,
     run_watch,
+    should_send_daily_email,
 )
 from clicsante_monitor.notifier import AvailabilityEvent, EmailNotifier
 from clicsante_monitor.state import StateStore
@@ -413,3 +414,103 @@ def test_run_watch_skips_fetch_during_quiet_hours(tmp_path: Path) -> None:
     assert slept == [9000.0]  # 02:30 -> 05:00
     assert client.get_public_schedule.call_count == 1
     assert any("Quiet hours active" in line for line in logs)
+
+
+def test_should_send_daily_email_and_state_dedup(tmp_path: Path) -> None:
+    weekdays = (0, 1, 2, 3, 4)
+    # 2027-01-11 is a Monday, 2027-01-10 is a Sunday
+    mon_before = datetime(2027, 1, 11, 18, 59, tzinfo=timezone.utc)
+    mon_after = datetime(2027, 1, 11, 19, 5, tzinfo=timezone.utc)
+    sun_after = datetime(2027, 1, 10, 19, 5, tzinfo=timezone.utc)
+
+    assert should_send_daily_email(mon_before, time(19, 0), weekdays, None) is False
+    assert should_send_daily_email(mon_after, time(19, 0), weekdays, None) is True
+    assert should_send_daily_email(mon_after, time(19, 0), weekdays, "2027-01-11") is False
+    assert should_send_daily_email(sun_after, time(19, 0), weekdays, None) is False
+    assert should_send_daily_email(mon_after, None, weekdays, None) is False
+
+    # Persists across reloads
+    state_path = tmp_path / "state.json"
+    state = StateStore(state_path)
+    state.set_last_daily_email_date("2027-01-11")
+    state.save()
+    reloaded = StateStore(state_path)
+    assert reloaded.get_last_daily_email_date() == "2027-01-11"
+
+
+def test_run_watch_sends_daily_summary_once(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    config = AppConfig(
+        targets=(target,),
+        poll_interval_seconds=1200,
+        poll_jitter_seconds=0,
+        timezone="UTC",
+        daily_email_time=time(19, 0),
+        daily_email_days=(0, 1, 2, 3, 4),
+        state_file=tmp_path / "state.json",
+    )
+    client = MagicMock(spec=ClicSanteClient)
+    client.get_establishment.return_value = {"name": "Example Clinic"}
+    client.get_places.return_value = [{"id": 5678}]
+    client.get_services.return_value = [{"id": 999999, "name_en": "Example Service"}]
+    client.get_first_availability.return_value = None
+    client.get_public_schedule.return_value = {
+        "availabilities": [],
+        "daysComplete": [],
+        "upcomingAvailabilities": [],
+        "pastAvailabilities": [],
+    }
+    state = StateStore(config.state_file)
+    notifier = MagicMock()
+    monday_evening = datetime(2027, 1, 11, 19, 5, tzinfo=timezone.utc)
+
+    run_watch(
+        config,
+        client,
+        state,
+        notifier,
+        output=lambda _: None,
+        sleep_fn=lambda _: None,
+        max_cycles=2,
+        now_fn=lambda: monday_evening,
+    )
+
+    assert notifier.send_daily_summary.call_count == 1
+    assert state.get_last_daily_email_date() == "2027-01-11"
+
+
+def test_email_notifier_daily_summary_format() -> None:
+    smtp_tls = SmtpConfig(
+        host="smtp.example.com",
+        port=587,
+        use_tls=True,
+        username="sender@example.com",
+        password="secret",
+        email_from="sender@example.com",
+        email_to=("dest@example.com",),
+    )
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    sample_result = check_target(
+        FakeClient(
+            schedules={
+                "2027-01-01": {
+                    "availabilities": [],
+                    "daysComplete": ["2027-01-06"],
+                    "upcomingAvailabilities": ["2027-01-20"],
+                    "pastAvailabilities": [],
+                }
+            }
+        ),
+        target,
+        today=date(2027, 1, 1),
+    )
+    with patch("clicsante_monitor.notifier.smtplib.SMTP") as mock_smtp_cls:
+        smtp_instance = mock_smtp_cls.return_value.__enter__.return_value
+        EmailNotifier(smtp_tls).send_daily_summary(
+            [sample_result],
+            format_result(sample_result),
+            "2027-01-11T19:05:00-05:00",
+        )
+        sent_msg = smtp_instance.send_message.call_args.args[0]
+        assert "Daily summary (2027-01-11)" in sent_msg["Subject"]
+        assert "Daily Summary" in sent_msg.get_body(preferencelist=("html",)).get_content()
