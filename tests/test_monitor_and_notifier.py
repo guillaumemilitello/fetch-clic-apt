@@ -608,3 +608,109 @@ def test_cli_test_notify_handles_bad_smtp_port_cleanly(tmp_path: Path, capsys: p
     code = check_availabilities.main(["--env-file", str(bad_env), "--test-notify"])
     assert code == 2
     assert "Configuration error" in capsys.readouterr().err
+
+
+def test_run_watch_sends_startup_email_once_and_avoids_daily_duplicate(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    client = MagicMock(spec=ClicSanteClient)
+    client.get_establishment.return_value = {"name": "Example Clinic"}
+    client.get_places.return_value = [{"id": 5678}]
+    client.get_services.return_value = [{"id": 999999, "name_en": "Example Service"}]
+    client.get_first_availability.return_value = None
+    client.get_public_schedule.return_value = {
+        "availabilities": [],
+        "daysComplete": [],
+        "upcomingAvailabilities": [],
+        "pastAvailabilities": [],
+    }
+
+    # Case 1: Startup before 19:00 sends startup summary once across 2 cycles
+    cfg_morning = AppConfig(
+        targets=(target,),
+        poll_interval_seconds=1200,
+        poll_jitter_seconds=0,
+        timezone="UTC",
+        daily_email_time=time(19, 0),
+        daily_email_days=(0, 1, 2, 3, 4),
+        send_startup_email=True,
+        state_file=tmp_path / "state1.json",
+    )
+    notifier1 = MagicMock()
+    monday_morning = datetime(2027, 1, 11, 10, 0, tzinfo=timezone.utc)
+    run_watch(
+        cfg_morning,
+        client,
+        StateStore(cfg_morning.state_file),
+        notifier1,
+        output=lambda _: None,
+        sleep_fn=lambda _: None,
+        max_cycles=2,
+        now_fn=lambda: monday_morning,
+    )
+    assert notifier1.send_startup_summary.call_count == 1
+    assert notifier1.send_daily_summary.call_count == 0
+
+    # Case 2: Startup after 19:00 on a weekday sends daily summary only (no duplicate startup email)
+    cfg_evening = AppConfig(
+        targets=(target,),
+        poll_interval_seconds=1200,
+        poll_jitter_seconds=0,
+        timezone="UTC",
+        daily_email_time=time(19, 0),
+        daily_email_days=(0, 1, 2, 3, 4),
+        send_startup_email=True,
+        state_file=tmp_path / "state2.json",
+    )
+    notifier2 = MagicMock()
+    monday_evening = datetime(2027, 1, 11, 19, 5, tzinfo=timezone.utc)
+    run_watch(
+        cfg_evening,
+        client,
+        StateStore(cfg_evening.state_file),
+        notifier2,
+        output=lambda _: None,
+        sleep_fn=lambda _: None,
+        max_cycles=2,
+        now_fn=lambda: monday_evening,
+    )
+    assert notifier2.send_daily_summary.call_count == 1
+    assert notifier2.send_startup_summary.call_count == 0
+
+
+def test_email_notifier_startup_summary_format() -> None:
+    smtp_tls = SmtpConfig(
+        host="smtp.example.com",
+        port=587,
+        use_tls=True,
+        username="sender@example.com",
+        password="secret",
+        email_from="sender@example.com",
+        email_to=("dest@example.com",),
+    )
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    sample_result = check_target(
+        FakeClient(
+            schedules={
+                "2027-01-01": {
+                    "availabilities": [],
+                    "daysComplete": ["2027-01-06"],
+                    "upcomingAvailabilities": ["2027-01-20"],
+                    "pastAvailabilities": [],
+                }
+            }
+        ),
+        target,
+        today=date(2027, 1, 1),
+    )
+    with patch("clicsante_monitor.notifier.smtplib.SMTP") as mock_smtp_cls:
+        smtp_instance = mock_smtp_cls.return_value.__enter__.return_value
+        EmailNotifier(smtp_tls).send_startup_summary(
+            [sample_result],
+            format_result(sample_result),
+            "2027-01-11T10:00:00-05:00",
+        )
+        sent_msg = smtp_instance.send_message.call_args.args[0]
+        assert "Monitor started (2027-01-11)" in sent_msg["Subject"]
+        html_body = sent_msg.get_body(preferencelist=("html",)).get_content()
+        assert "Monitor Started" in html_body
+        assert "Full (1)" in html_body

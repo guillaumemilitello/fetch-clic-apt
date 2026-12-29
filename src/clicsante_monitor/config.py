@@ -297,6 +297,7 @@ class AppConfig:
     quiet_hours_end: time | None = None
     daily_email_time: time | None = None
     daily_email_days: tuple[int, ...] = DEFAULT_DAILY_EMAIL_DAYS
+    send_startup_email: bool = False
     state_file: Path = Path("state.json")
     smtp: SmtpConfig = field(default_factory=SmtpConfig)
 
@@ -523,6 +524,7 @@ def load_config(
 
     daily_email_time = parse_time_hhmm(values.get("DAILY_EMAIL_TIME"), "DAILY_EMAIL_TIME")
     daily_email_days = parse_weekdays(values.get("DAILY_EMAIL_DAYS"), "DAILY_EMAIL_DAYS")
+    send_startup_email = _parse_bool(values.get("SEND_STARTUP_EMAIL"), default=False)
 
     smtp = SmtpConfig(
         host=_clean_env_str(values.get("SMTP_HOST")),
@@ -549,6 +551,7 @@ def load_config(
         quiet_hours_end=quiet_end,
         daily_email_time=daily_email_time,
         daily_email_days=daily_email_days,
+        send_startup_email=send_startup_email,
         state_file=state_file,
         smtp=smtp,
     )

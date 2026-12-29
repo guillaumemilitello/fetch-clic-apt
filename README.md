@@ -53,7 +53,7 @@ Verify your SMTP setup (includes a live appointment snapshot in the test email):
 .venv\Scripts\python.exe check_availabilities.py --watch
 ```
 
-Watch mode enforces a polite floor of `300s` (5 minutes), defaults to `1200s` (20 minutes) with `±60s` random jitter, supports optional quiet hours (`QUIET_HOURS_START=02:00`, `QUIET_HOURS_END=05:00` in `CLICSANTE_TIMEZONE`), supports an optional scheduled daily summary email (`DAILY_EMAIL_TIME=19:00`, `DAILY_EMAIL_DAYS=mon,tue,wed,thu,fri`), and applies exponential backoff on HTTP `429` or transient errors.
+Watch mode enforces a polite floor of `300s` (5 minutes), defaults to `1200s` (20 minutes) with `±60s` random jitter, supports optional quiet hours (`QUIET_HOURS_START=02:00`, `QUIET_HOURS_END=05:00` in `CLICSANTE_TIMEZONE`), supports an optional scheduled daily summary email (`DAILY_EMAIL_TIME=19:00`, `DAILY_EMAIL_DAYS=mon,tue,wed,thu,fri`) and a startup status email (`SEND_STARTUP_EMAIL=true`, enabled by default in Docker), and applies exponential backoff on HTTP `429` or transient errors.
 
 ---
 

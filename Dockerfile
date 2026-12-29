@@ -3,7 +3,8 @@ FROM python:3.13-alpine
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=America/Toronto \
-    STATE_FILE=/data/state.json
+    STATE_FILE=/data/state.json \
+    SEND_STARTUP_EMAIL=true
 
 RUN apk add --no-cache tzdata
 

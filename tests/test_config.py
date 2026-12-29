@@ -186,6 +186,16 @@ def test_parse_weekdays_and_daily_email_config() -> None:
     )
     assert cfg.daily_email_time == time(19, 0)
     assert cfg.daily_email_days == (0, 2, 4)
+    assert cfg.send_startup_email is False
+
+    cfg_startup = load_config(
+        environ={
+            "CLICSANTE_ESTABLISHMENT_ID": "1234",
+            "CLICSANTE_SERVICE_ID": "999",
+            "SEND_STARTUP_EMAIL": "true",
+        }
+    )
+    assert cfg_startup.send_startup_email is True
 
 
 def test_load_config_strips_docker_env_file_quotes() -> None:

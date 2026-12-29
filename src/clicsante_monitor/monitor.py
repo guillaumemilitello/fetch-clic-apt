@@ -371,10 +371,13 @@ def run_watch(
         if config.daily_email_time
         else ""
     )
+    startup_desc = ", startup_email=on" if config.send_startup_email else ""
     output(
         f"Starting Clic Santé monitor for {len(config.targets)} target(s) "
-        f"(interval={base_interval}s, jitter=±{config.poll_jitter_seconds}s{quiet_desc}{daily_desc})."
+        f"(interval={base_interval}s, jitter=±{config.poll_jitter_seconds}s"
+        f"{quiet_desc}{daily_desc}{startup_desc})."
     )
+    startup_email_pending = config.send_startup_email and notifier is not None
 
     try:
         while not stop_event.is_set() and (max_cycles is None or cycles < max_cycles):
@@ -425,18 +428,26 @@ def run_watch(
                 consecutive_errors = 0
                 if notifier is not None:
                     check_now = get_now()
-                    if should_send_daily_email(
+                    daily_due = should_send_daily_email(
                         check_now,
                         config.daily_email_time,
                         config.daily_email_days,
                         state.get_last_daily_email_date(),
-                    ):
+                    )
+                    if daily_due:
                         plain_snapshot = "\n\n".join(format_result(r) for r in results)
                         sent_at = check_now.isoformat(timespec="seconds")
                         notifier.send_daily_summary(results, plain_snapshot, sent_at)
                         state.set_last_daily_email_date(check_now.date().isoformat())
                         state.save()
+                        startup_email_pending = False
                         output(f"  -> Daily summary email sent ({check_now.date().isoformat()}).")
+                    elif startup_email_pending:
+                        plain_snapshot = "\n\n".join(format_result(r) for r in results)
+                        sent_at = check_now.isoformat(timespec="seconds")
+                        notifier.send_startup_summary(results, plain_snapshot, sent_at)
+                        startup_email_pending = False
+                        output(f"  -> Startup status email sent ({sent_at}).")
             except RateLimitError as exc:
                 consecutive_errors += 1
                 backoff = min(base_interval * (2**consecutive_errors), 3600)
