@@ -6,6 +6,7 @@
 targets.json
 state.json
 data/
+docker-compose.override.yml
 
 # Python
 .venv/

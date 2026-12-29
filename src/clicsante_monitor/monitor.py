@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import random
+import signal
+import threading
 import time
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone as dt_timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
+
+_WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 from .client import ClicSanteApiError, ClicSanteClient, RateLimitError
 from .config import AppConfig, MIN_POLL_INTERVAL_SECONDS, TargetConfig
@@ -192,11 +196,19 @@ def adjust_delay_for_quiet_hours(
     *,
     jitter_seconds: int = 0,
 ) -> float:
-    """Ensure polling neither runs now nor wakes up inside [quiet_start, quiet_end)."""
+    """Ensure polling neither runs now nor wakes up inside [quiet_start, quiet_end).
+
+    Uses UTC-based elapsed arithmetic so DST transitions (e.g. 02:00 America/Toronto)
+    do not skew sleep duration by an hour.
+    """
     if quiet_start is None or quiet_end is None:
         return delay_seconds
 
-    candidate = now + timedelta(seconds=delay_seconds)
+    tz = now.tzinfo
+    now_utc = now.astimezone(dt_timezone.utc) if tz is not None else now
+    candidate_utc = now_utc + timedelta(seconds=delay_seconds)
+    candidate = candidate_utc.astimezone(tz) if tz is not None else candidate_utc
+
     if not is_in_quiet_hours(candidate.time(), quiet_start, quiet_end):
         return delay_seconds
 
@@ -205,16 +217,18 @@ def adjust_delay_for_quiet_hours(
         minute=quiet_end.minute,
         second=0,
         microsecond=0,
+        fold=0,
     )
     if candidate.time() >= quiet_end:
         wake_at = end_today + timedelta(days=1)
     else:
         wake_at = end_today
 
+    wake_utc = wake_at.astimezone(dt_timezone.utc) if tz is not None else wake_at
     if jitter_seconds > 0:
-        wake_at += timedelta(seconds=random.randint(0, jitter_seconds))
+        wake_utc += timedelta(seconds=random.randint(0, jitter_seconds))
 
-    return max((wake_at - now).total_seconds(), 0.0)
+    return max((wake_utc - now_utc).total_seconds(), 0.0)
 
 
 def _now_in_tz(timezone_name: str) -> datetime:
@@ -250,43 +264,63 @@ def run_once(
     *,
     output: Callable[[str], None] | None = None,
     today: date | None = None,
+    continue_on_error: bool = False,
 ) -> tuple[list[CheckResult], list[AvailabilityEvent]]:
-    """Run one check across all targets and alert only on newly bookable dates."""
+    """Run one check across all targets and alert only on newly bookable dates.
+
+    State is updated and persisted ONLY after email delivery succeeds so a transient
+    SMTP failure never drops an alert on subsequent retries.
+    """
     results: list[CheckResult] = []
     events: list[AvailabilityEvent] = []
+    first_error: Exception | None = None
 
     for target in config.targets:
-        result = check_target(client, target, today=today)
-        results.append(result)
-        new_dates = state.diff_and_update(
-            result.target_key,
-            list(result.available_dates),
-            result.checked_at,
-        )
+        try:
+            result = check_target(client, target, today=today)
+            results.append(result)
+            available_list = list(result.available_dates)
+            new_dates = state.get_new_available_dates(result.target_key, available_list)
 
-        if output is not None:
-            output(format_result(result))
+            if output is not None:
+                output(format_result(result))
 
-        if new_dates:
-            event = AvailabilityEvent(
-                target_label=result.target_label,
-                establishment_name=result.establishment_name,
-                service_name=result.service_name,
-                new_dates=tuple(new_dates),
-                all_available_dates=result.available_dates,
-                booking_url=result.booking_url,
-            )
-            events.append(event)
-            if notifier is not None:
-                notifier.send_availability(event)
-                if output is not None:
-                    output(f"  -> Alert sent for new bookable date(s): {', '.join(new_dates)}")
-        elif output is not None and result.available_dates:
-            output("  -> Bookable date(s) already alerted earlier (no duplicate email).")
+            if new_dates:
+                event = AvailabilityEvent(
+                    target_label=result.target_label,
+                    establishment_name=result.establishment_name,
+                    service_name=result.service_name,
+                    new_dates=tuple(new_dates),
+                    all_available_dates=result.available_dates,
+                    booking_url=result.booking_url,
+                )
+                if notifier is not None:
+                    notifier.send_availability(event)
+                    if output is not None:
+                        output(f"  -> Alert sent for new bookable date(s): {', '.join(new_dates)}")
+                events.append(event)
+            elif output is not None and result.available_dates:
+                output("  -> Bookable date(s) already alerted earlier (no duplicate email).")
 
-        state.save()
+            state.record_available_dates(result.target_key, available_list, result.checked_at)
+            state.save()
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            if first_error is None:
+                first_error = exc
+            if output is not None:
+                label = target.label or target.target_key
+                output(f"Error checking target {label}: {exc}")
+
+    if first_error is not None:
+        raise first_error
 
     return results, events
+
+
+def _format_weekday_names(days: tuple[int, ...]) -> str:
+    return ",".join(_WEEKDAY_NAMES[d] for d in days if 0 <= d < len(_WEEKDAY_NAMES))
 
 
 def run_watch(
@@ -296,7 +330,7 @@ def run_watch(
     notifier: Notifier | None = None,
     *,
     output: Callable[[str], None] = print,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    sleep_fn: Callable[[float], None] | None = None,
     max_cycles: int | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> None:
@@ -306,6 +340,25 @@ def run_watch(
     cycles = 0
     get_now = now_fn or (lambda: _now_in_tz(config.timezone))
 
+    stop_event = threading.Event()
+    prev_sigterm = None
+    install_sigterm = (
+        sleep_fn is None
+        and threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    )
+    if install_sigterm:
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    def _wait(seconds: float) -> None:
+        if sleep_fn is not None:
+            sleep_fn(seconds)
+        else:
+            stop_event.wait(seconds)
+
     quiet_desc = (
         f", quiet={config.quiet_hours_start.strftime('%H:%M')}-"
         f"{config.quiet_hours_end.strftime('%H:%M')} {config.timezone}"
@@ -314,7 +367,7 @@ def run_watch(
     )
     daily_desc = (
         f", daily={config.daily_email_time.strftime('%H:%M')} "
-        f"({','.join(str(d) for d in config.daily_email_days)})"
+        f"({_format_weekday_names(config.daily_email_days)})"
         if config.daily_email_time
         else ""
     )
@@ -324,7 +377,7 @@ def run_watch(
     )
 
     try:
-        while max_cycles is None or cycles < max_cycles:
+        while not stop_event.is_set() and (max_cycles is None or cycles < max_cycles):
             now = get_now()
             if (
                 config.quiet_hours_start is not None
@@ -338,14 +391,20 @@ def run_watch(
                     config.quiet_hours_end,
                     jitter_seconds=config.poll_jitter_seconds,
                 )
-                wake_at = now + timedelta(seconds=sleep_seconds)
+                wake_at = (
+                    (now.astimezone(dt_timezone.utc) + timedelta(seconds=sleep_seconds)).astimezone(
+                        now.tzinfo
+                    )
+                    if now.tzinfo is not None
+                    else now + timedelta(seconds=sleep_seconds)
+                )
                 output(
                     f"[{now.isoformat(timespec='seconds')}] Quiet hours active "
                     f"({config.quiet_hours_start.strftime('%H:%M')}-"
                     f"{config.quiet_hours_end.strftime('%H:%M')}). "
                     f"Sleeping until {wake_at.strftime('%Y-%m-%d %H:%M:%S %Z')}."
                 )
-                sleep_fn(sleep_seconds)
+                _wait(sleep_seconds)
                 continue
 
             cycles += 1
@@ -355,7 +414,14 @@ def run_watch(
             delay = max(delay, MIN_POLL_INTERVAL_SECONDS)
 
             try:
-                results, _ = run_once(config, client, state, notifier, output=output)
+                results, _ = run_once(
+                    config,
+                    client,
+                    state,
+                    notifier,
+                    output=output,
+                    continue_on_error=True,
+                )
                 consecutive_errors = 0
                 if notifier is not None:
                     check_now = get_now()
@@ -385,7 +451,7 @@ def run_watch(
                 delay = min(base_interval * (2**consecutive_errors), 3600)
                 output(f"Unexpected error: {exc} Retrying in {delay}s.")
 
-            if max_cycles is not None and cycles >= max_cycles:
+            if stop_event.is_set() or (max_cycles is not None and cycles >= max_cycles):
                 break
 
             after_now = get_now()
@@ -397,13 +463,23 @@ def run_watch(
                 jitter_seconds=config.poll_jitter_seconds,
             )
             if adjusted_delay > delay:
-                wake_at = after_now + timedelta(seconds=adjusted_delay)
+                wake_at = (
+                    (
+                        after_now.astimezone(dt_timezone.utc) + timedelta(seconds=adjusted_delay)
+                    ).astimezone(after_now.tzinfo)
+                    if after_now.tzinfo is not None
+                    else after_now + timedelta(seconds=adjusted_delay)
+                )
                 output(
                     f"Next check deferred past quiet hours to "
                     f"{wake_at.strftime('%Y-%m-%d %H:%M:%S %Z')} ({int(adjusted_delay)}s)."
                 )
             else:
                 output(f"Next check in {int(adjusted_delay)}s...")
-            sleep_fn(adjusted_delay)
+            _wait(adjusted_delay)
     except KeyboardInterrupt:
+        pass
+    finally:
+        if install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         output("Monitor stopped.")

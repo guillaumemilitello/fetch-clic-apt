@@ -17,6 +17,7 @@ from clicsante_monitor.client import ClicSanteApiError, ClicSanteClient
 from clicsante_monitor.config import (
     ConfigError,
     SmtpConfig,
+    _clean_env_str,
     _merge_env,
     _parse_bool,
     _parse_email_list,
@@ -105,16 +106,20 @@ def main(argv: list[str] | None = None) -> int:
                 require_min_interval=False,
             )
         except ConfigError:
-            values = _merge_env(args.env_file, os.environ)
-            smtp = SmtpConfig(
-                host=(values.get("SMTP_HOST") or "").strip(),
-                port=_parse_int(values.get("SMTP_PORT"), "SMTP_PORT", 587),
-                use_tls=_parse_bool(values.get("SMTP_USE_TLS"), default=True),
-                username=(values.get("SMTP_USERNAME") or "").strip(),
-                password=values.get("SMTP_PASSWORD") or "",
-                email_from=(values.get("EMAIL_FROM") or "").strip(),
-                email_to=_parse_email_list(values.get("EMAIL_TO")),
-            )
+            try:
+                values = _merge_env(args.env_file, os.environ)
+                smtp = SmtpConfig(
+                    host=_clean_env_str(values.get("SMTP_HOST")),
+                    port=_parse_int(values.get("SMTP_PORT"), "SMTP_PORT", 587),
+                    use_tls=_parse_bool(values.get("SMTP_USE_TLS"), default=True),
+                    username=_clean_env_str(values.get("SMTP_USERNAME")),
+                    password=values.get("SMTP_PASSWORD") or "",
+                    email_from=_clean_env_str(values.get("EMAIL_FROM")),
+                    email_to=_parse_email_list(values.get("EMAIL_TO")),
+                )
+            except ConfigError as smtp_exc:
+                print(f"Configuration error: {smtp_exc}", file=sys.stderr)
+                return 2
             notifier = EmailNotifier(smtp)
         else:
             notifier = EmailNotifier(config.smtp)

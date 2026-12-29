@@ -10,5 +10,6 @@ __pycache__/
 targets.json
 state.json
 data/
+docker-compose.override.yml
 tests/
 *.log

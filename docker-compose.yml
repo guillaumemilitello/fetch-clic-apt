@@ -12,7 +12,8 @@ services:
       - STATE_FILE=/data/state.json
     volumes:
       - ./data:/data
-      - ./targets.local.json:/app/targets.local.json:ro
+      # Uncomment if monitoring multiple clinics via targets.local.json:
+      # - ./targets.local.json:/app/targets.local.json:ro
     logging:
       driver: json-file
       options:

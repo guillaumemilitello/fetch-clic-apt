@@ -39,6 +39,24 @@ class StateStore:
             return []
         return [str(item) for item in raw]
 
+    def get_new_available_dates(self, target_key: str, available_dates: list[str]) -> list[str]:
+        """Return newly discovered bookable dates without mutating state."""
+        previous = set(self.get_last_available_dates(target_key))
+        current_sorted = sorted(set(available_dates))
+        return [d for d in current_sorted if d not in previous]
+
+    def record_available_dates(
+        self,
+        target_key: str,
+        available_dates: list[str],
+        checked_at: str,
+    ) -> None:
+        """Record the latest seen bookable dates in memory for a target key."""
+        self._data[target_key] = {
+            "last_available_dates": sorted(set(available_dates)),
+            "last_checked_at": checked_at,
+        }
+
     def diff_and_update(
         self,
         target_key: str,
@@ -46,13 +64,8 @@ class StateStore:
         checked_at: str,
     ) -> list[str]:
         """Return newly discovered bookable dates and update in-memory state."""
-        previous = set(self.get_last_available_dates(target_key))
-        current_sorted = sorted(set(available_dates))
-        new_dates = [d for d in current_sorted if d not in previous]
-        self._data[target_key] = {
-            "last_available_dates": current_sorted,
-            "last_checked_at": checked_at,
-        }
+        new_dates = self.get_new_available_dates(target_key, available_dates)
+        self.record_available_dates(target_key, available_dates, checked_at)
         return new_dates
 
     def get_last_daily_email_date(self) -> str | None:

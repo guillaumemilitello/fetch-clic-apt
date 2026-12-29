@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -513,4 +514,97 @@ def test_email_notifier_daily_summary_format() -> None:
         )
         sent_msg = smtp_instance.send_message.call_args.args[0]
         assert "Daily summary (2027-01-11)" in sent_msg["Subject"]
-        assert "Daily Summary" in sent_msg.get_body(preferencelist=("html",)).get_content()
+        html_body = sent_msg.get_body(preferencelist=("html",)).get_content()
+        assert "Daily Summary" in html_body
+        assert "Full (1)" in html_body
+
+
+def test_smtp_failure_preserves_alert_for_next_retry(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, places=(5678,), months_ahead=1)
+    config = AppConfig(targets=(target,), state_file=tmp_path / "state.json")
+    state = StateStore(config.state_file)
+    client = FakeClient(
+        schedules={
+            "2027-01-01": {
+                "availabilities": ["2027-01-10"],
+                "daysComplete": [],
+                "upcomingAvailabilities": [],
+                "pastAvailabilities": [],
+            }
+        }
+    )
+    notifier = MagicMock()
+    notifier.send_availability.side_effect = [RuntimeError("SMTP temporary error"), None]
+
+    with pytest.raises(RuntimeError, match="SMTP temporary error"):
+        run_once(config, client, state, notifier, today=date(2027, 1, 1))
+
+    # In-memory state must NOT have recorded 2027-01-10 yet
+    assert state.get_last_available_dates(target.target_key) == []
+
+    # Second attempt using the SAME StateStore must retry and deliver the alert
+    _, events = run_once(config, client, state, notifier, today=date(2027, 1, 1))
+    assert len(events) == 1
+    assert events[0].new_dates == ("2027-01-10",)
+    assert notifier.send_availability.call_count == 2
+    assert state.get_last_available_dates(target.target_key) == ["2027-01-10"]
+
+
+def test_run_once_continue_on_error_checks_remaining_targets(tmp_path: Path) -> None:
+    t1 = TargetConfig(establishment_id=1111, service_id=100, months_ahead=1, label="Clinic 1")
+    t2 = TargetConfig(establishment_id=2222, service_id=200, months_ahead=1, label="Clinic 2")
+    config = AppConfig(targets=(t1, t2), state_file=tmp_path / "state.json")
+    state = StateStore(config.state_file)
+    notifier = MagicMock()
+
+    client = MagicMock(spec=ClicSanteClient)
+    client.get_establishment.side_effect = [
+        RuntimeError("Clinic 1 down"),
+        {"name": "Clinic 2"},
+    ]
+    client.get_places.return_value = [{"id": 5678}]
+    client.get_services.return_value = [{"id": 200, "name_en": "Service 2"}]
+    client.get_first_availability.return_value = None
+    client.get_public_schedule.return_value = {
+        "availabilities": ["2027-01-15"],
+        "daysComplete": [],
+        "upcomingAvailabilities": [],
+        "pastAvailabilities": [],
+    }
+
+    with pytest.raises(RuntimeError, match="Clinic 1 down"):
+        run_once(config, client, state, notifier, today=date(2027, 1, 1), continue_on_error=True)
+
+    # Clinic 2 must still have been checked, alerted, and saved!
+    assert notifier.send_availability.call_count == 1
+    assert state.get_last_available_dates(t2.target_key) == ["2027-01-15"]
+
+
+def test_quiet_hours_dst_transitions_america_toronto() -> None:
+    tz = ZoneInfo("America/Toronto")
+    start, end = time(2, 0), time(5, 0)
+
+    # Spring forward (2027-03-14: 02:00 EST jumps to 03:00 EDT).
+    # At 01:50 EST, waking at 05:00 EDT is 2h10m (7800s) of real elapsed time.
+    spring_now = datetime(2027, 3, 14, 1, 50, tzinfo=tz)
+    spring_delay = adjust_delay_for_quiet_hours(spring_now, 1200, start, end, jitter_seconds=0)
+    assert spring_delay == 7800.0
+
+    # Fall back (2027-11-07: 02:00 EDT repeats as 01:00 EST).
+    # At 01:50 EST (fold=1), waking at 05:00 EST is 3h10m (11400s);
+    # at 01:50 EDT (fold=0), +20m lands at 01:10 EST (still outside 02:00-05:00) -> unchanged 1200s!
+    fall_fold0 = datetime(2027, 11, 7, 1, 50, tzinfo=tz, fold=0)
+    assert adjust_delay_for_quiet_hours(fall_fold0, 1200, start, end, jitter_seconds=0) == 1200
+    fall_fold1 = datetime(2027, 11, 7, 1, 50, tzinfo=tz, fold=1)
+    assert adjust_delay_for_quiet_hours(fall_fold1, 1200, start, end, jitter_seconds=0) == 11400.0
+
+
+def test_cli_test_notify_handles_bad_smtp_port_cleanly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import check_availabilities
+
+    bad_env = tmp_path / ".env"
+    bad_env.write_text("SMTP_PORT=not-a-number\n", encoding="utf-8")
+    code = check_availabilities.main(["--env-file", str(bad_env), "--test-notify"])
+    assert code == 2
+    assert "Configuration error" in capsys.readouterr().err

@@ -186,3 +186,18 @@ def test_parse_weekdays_and_daily_email_config() -> None:
     )
     assert cfg.daily_email_time == time(19, 0)
     assert cfg.daily_email_days == (0, 2, 4)
+
+
+def test_load_config_strips_docker_env_file_quotes() -> None:
+    cfg = load_config(
+        environ={
+            "CLICSANTE_BOOKING_URL": '"https://clients3.clicsante.ca/1234/take-appt?portalEst=999"',
+            "SMTP_HOST": "'smtp.gmail.com'",
+            "EMAIL_FROM": '"Clic Santé Monitor <sender@example.com>"',
+            "EMAIL_TO": '"dest@example.com"',
+        }
+    )
+    assert cfg.targets[0].establishment_id == 1234
+    assert cfg.smtp.host == "smtp.gmail.com"
+    assert cfg.smtp.email_from == "Clic Santé Monitor <sender@example.com>"
+    assert cfg.smtp.email_to == ("dest@example.com",)

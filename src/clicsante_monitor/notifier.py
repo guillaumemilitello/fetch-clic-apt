@@ -170,6 +170,7 @@ def _build_snapshot_cards_html(results: Sequence[Any]) -> str:
             border="#e5e7eb",
             empty_text="None",
         )
+        full_label = f"Full ({len(r.full_dates)})" if r.full_dates else "Full"
         earliest = _format_local_slot(r.first_slot_start, r.timezone)
         months = ", ".join(r.months_checked)
         safe_url = html.escape(r.booking_url, quote=True)
@@ -196,8 +197,8 @@ def _build_snapshot_cards_html(results: Sequence[Any]) -> str:
             '<tr><td style="padding:6px 0;font-size:12px;font-weight:600;color:#374151;'
             'vertical-align:top;border-top:1px solid #f3f4f6;">Upcoming</td>'
             f'<td style="padding:4px 0;border-top:1px solid #f3f4f6;">{upcoming_html}</td></tr>'
-            '<tr><td style="padding:6px 0;font-size:12px;font-weight:600;color:#374151;'
-            'vertical-align:top;border-top:1px solid #f3f4f6;">Full</td>'
+            f'<tr><td style="padding:6px 0;font-size:12px;font-weight:600;color:#374151;'
+            f'vertical-align:top;border-top:1px solid #f3f4f6;">{full_label}</td>'
             f'<td style="padding:4px 0;border-top:1px solid #f3f4f6;">{full_html}</td></tr>'
             '<tr><td style="padding:6px 0;font-size:12px;font-weight:600;color:#374151;'
             'border-top:1px solid #f3f4f6;">Earliest slot</td>'

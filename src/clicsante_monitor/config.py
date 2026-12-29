@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from dotenv import dotenv_values
 
 MIN_POLL_INTERVAL_SECONDS = 300
-DEFAULT_POLL_INTERVAL_SECONDS = 600
+DEFAULT_POLL_INTERVAL_SECONDS = 1200
 DEFAULT_POLL_JITTER_SECONDS = 60
 DEFAULT_TIMEZONE = "America/Toronto"
 DEFAULT_MONTHS_AHEAD = 3
@@ -53,6 +53,16 @@ def redact(value: str | None) -> str:
     if not value:
         return "<unset>"
     return "<redacted>"
+
+
+def _clean_env_str(raw: str | None) -> str:
+    """Strip whitespace and matching surrounding quotes (handles Docker --env-file)."""
+    if not raw:
+        return ""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1].strip()
+    return value
 
 
 def _parse_bool(raw: str | bool | None, default: bool = False) -> bool:
@@ -96,9 +106,10 @@ def _parse_int_list(raw: str | list[int] | list[str] | None, name: str) -> tuple
 
 
 def _parse_email_list(raw: str | None) -> tuple[str, ...]:
-    if not raw:
+    cleaned = _clean_env_str(raw)
+    if not cleaned:
         return ()
-    return tuple(part.strip() for part in raw.split(",") if part.strip())
+    return tuple(part.strip() for part in cleaned.split(",") if part.strip())
 
 
 def parse_time_hhmm(raw: str | None, name: str) -> time | None:
@@ -401,13 +412,18 @@ def load_config(
     """Load application configuration from .env and environment variables."""
     values = _merge_env(env_file, environ)
 
-    default_timezone = (values.get("CLICSANTE_TIMEZONE") or DEFAULT_TIMEZONE).strip()
+    default_timezone = _clean_env_str(values.get("CLICSANTE_TIMEZONE")) or DEFAULT_TIMEZONE
     default_months = (
         months_override
         if months_override is not None
         else _parse_int(values.get("CLICSANTE_MONTHS_AHEAD"), "CLICSANTE_MONTHS_AHEAD", DEFAULT_MONTHS_AHEAD)
     )
     default_gap_mode = _parse_bool(values.get("CLICSANTE_GAP_MODE"), default=False)
+
+    targets_file_raw = _clean_env_str(values.get("CLICSANTE_TARGETS_FILE"))
+    booking_url_raw = _clean_env_str(values.get("CLICSANTE_BOOKING_URL"))
+    est_id_raw = _clean_env_str(values.get("CLICSANTE_ESTABLISHMENT_ID"))
+    svc_id_raw = _clean_env_str(values.get("CLICSANTE_SERVICE_ID"))
 
     if url_override:
         parsed = parse_booking_url(url_override)
@@ -422,9 +438,9 @@ def load_config(
                 booking_url=parsed.clean_url,
             ),
         )
-    elif values.get("CLICSANTE_TARGETS_FILE", "").strip():
+    elif targets_file_raw:
         targets = _load_targets_file(
-            Path(values["CLICSANTE_TARGETS_FILE"].strip()),
+            Path(targets_file_raw),
             default_timezone,
             default_months,
             default_gap_mode,
@@ -443,8 +459,8 @@ def load_config(
                 )
                 for t in targets
             )
-    elif values.get("CLICSANTE_BOOKING_URL", "").strip():
-        parsed = parse_booking_url(values["CLICSANTE_BOOKING_URL"])
+    elif booking_url_raw:
+        parsed = parse_booking_url(booking_url_raw)
         targets = (
             TargetConfig(
                 establishment_id=parsed.establishment_id,
@@ -456,10 +472,10 @@ def load_config(
                 booking_url=parsed.clean_url,
             ),
         )
-    elif values.get("CLICSANTE_ESTABLISHMENT_ID", "").strip() and values.get("CLICSANTE_SERVICE_ID", "").strip():
-        est_id = _parse_int(values.get("CLICSANTE_ESTABLISHMENT_ID"), "CLICSANTE_ESTABLISHMENT_ID", 0)
-        svc_id = _parse_int(values.get("CLICSANTE_SERVICE_ID"), "CLICSANTE_SERVICE_ID", 0)
-        places = _parse_int_list(values.get("CLICSANTE_PLACES"), "CLICSANTE_PLACES")
+    elif est_id_raw and svc_id_raw:
+        est_id = _parse_int(est_id_raw, "CLICSANTE_ESTABLISHMENT_ID", 0)
+        svc_id = _parse_int(svc_id_raw, "CLICSANTE_SERVICE_ID", 0)
+        places = _parse_int_list(_clean_env_str(values.get("CLICSANTE_PLACES")), "CLICSANTE_PLACES")
         targets = (
             TargetConfig(
                 establishment_id=est_id,
@@ -509,18 +525,18 @@ def load_config(
     daily_email_days = parse_weekdays(values.get("DAILY_EMAIL_DAYS"), "DAILY_EMAIL_DAYS")
 
     smtp = SmtpConfig(
-        host=(values.get("SMTP_HOST") or "").strip(),
+        host=_clean_env_str(values.get("SMTP_HOST")),
         port=_parse_int(values.get("SMTP_PORT"), "SMTP_PORT", 587),
         use_tls=_parse_bool(values.get("SMTP_USE_TLS"), default=True),
-        username=(values.get("SMTP_USERNAME") or "").strip(),
+        username=_clean_env_str(values.get("SMTP_USERNAME")),
         password=values.get("SMTP_PASSWORD") or "",
-        email_from=(values.get("EMAIL_FROM") or "").strip(),
+        email_from=_clean_env_str(values.get("EMAIL_FROM")),
         email_to=_parse_email_list(values.get("EMAIL_TO")),
     )
 
-    state_file = Path((values.get("STATE_FILE") or "state.json").strip())
-    auth_header = (values.get("CLICSANTE_AUTH_HEADER") or "").strip()
-    product_header = (values.get("CLICSANTE_PRODUCT_HEADER") or "clicsante").strip()
+    state_file = Path(_clean_env_str(values.get("STATE_FILE")) or "state.json")
+    auth_header = _clean_env_str(values.get("CLICSANTE_AUTH_HEADER"))
+    product_header = _clean_env_str(values.get("CLICSANTE_PRODUCT_HEADER")) or "clicsante"
 
     return AppConfig(
         targets=targets,
