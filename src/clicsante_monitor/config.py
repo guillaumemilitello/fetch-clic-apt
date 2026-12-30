@@ -42,6 +42,9 @@ _WEEKDAY_MAP = {
     "sunday": 6,
 }
 DEFAULT_DAILY_EMAIL_DAYS = (0, 1, 2, 3, 4)  # Monday-Friday
+DEFAULT_ERROR_ALERT_THRESHOLD = 2
+DEFAULT_ERROR_ALERT_COOLDOWN_SECONDS = 14400  # 4 hours
+DEFAULT_DAILY_HISTORY_LIMIT = 50
 
 
 class ConfigError(ValueError):
@@ -124,6 +127,22 @@ def parse_time_hhmm(raw: str | None, name: str) -> time | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ConfigError(f"{name} is out of range (00:00-23:59), got {raw!r}.")
     return time(hour=hour, minute=minute)
+
+
+def parse_time_list(raw: str | None, name: str) -> tuple[time, ...]:
+    """Parse comma-separated HH:MM (24-hour) strings into sorted unique time objects."""
+    cleaned = _clean_env_str(raw)
+    if not cleaned:
+        return ()
+    times: list[time] = []
+    for part in cleaned.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        parsed = parse_time_hhmm(item, name)
+        if parsed is not None:
+            times.append(parsed)
+    return tuple(sorted(set(times)))
 
 
 def parse_weekdays(raw: str | None, name: str = "DAILY_EMAIL_DAYS") -> tuple[int, ...]:
@@ -299,11 +318,20 @@ class AppConfig:
     timezone: str = DEFAULT_TIMEZONE
     quiet_hours_start: time | None = None
     quiet_hours_end: time | None = None
-    daily_email_time: time | None = None
+    daily_email_times: tuple[time, ...] = ()
     daily_email_days: tuple[int, ...] = DEFAULT_DAILY_EMAIL_DAYS
     send_startup_email: bool = False
+    error_alert_enabled: bool = True
+    error_alert_threshold: int = DEFAULT_ERROR_ALERT_THRESHOLD
+    error_alert_cooldown_seconds: int = DEFAULT_ERROR_ALERT_COOLDOWN_SECONDS
+    daily_history_limit: int = DEFAULT_DAILY_HISTORY_LIMIT
     state_file: Path = Path("state.json")
     smtp: SmtpConfig = field(default_factory=SmtpConfig)
+
+    @property
+    def daily_email_time(self) -> time | None:
+        """Backward-compatible accessor returning the first configured daily time."""
+        return self.daily_email_times[0] if self.daily_email_times else None
 
 
 def _target_from_dict(
@@ -526,9 +554,31 @@ def load_config(
     if quiet_start is not None and quiet_start == quiet_end:
         raise ConfigError("QUIET_HOURS_START and QUIET_HOURS_END cannot be identical.")
 
-    daily_email_time = parse_time_hhmm(values.get("DAILY_EMAIL_TIME"), "DAILY_EMAIL_TIME")
+    daily_email_times = parse_time_list(values.get("DAILY_EMAIL_TIME"), "DAILY_EMAIL_TIME")
     daily_email_days = parse_weekdays(values.get("DAILY_EMAIL_DAYS"), "DAILY_EMAIL_DAYS")
     send_startup_email = _parse_bool(values.get("SEND_STARTUP_EMAIL"), default=False)
+    error_alert_enabled = _parse_bool(values.get("ERROR_ALERT_ENABLED"), default=True)
+    error_alert_threshold = _parse_int(
+        values.get("ERROR_ALERT_THRESHOLD"),
+        "ERROR_ALERT_THRESHOLD",
+        DEFAULT_ERROR_ALERT_THRESHOLD,
+    )
+    if error_alert_threshold < 1:
+        raise ConfigError("ERROR_ALERT_THRESHOLD must be at least 1.")
+    error_alert_cooldown_seconds = _parse_int(
+        values.get("ERROR_ALERT_COOLDOWN_SECONDS"),
+        "ERROR_ALERT_COOLDOWN_SECONDS",
+        DEFAULT_ERROR_ALERT_COOLDOWN_SECONDS,
+    )
+    if error_alert_cooldown_seconds < 300:
+        raise ConfigError("ERROR_ALERT_COOLDOWN_SECONDS must be at least 300.")
+    daily_history_limit = _parse_int(
+        values.get("DAILY_HISTORY_LIMIT"),
+        "DAILY_HISTORY_LIMIT",
+        DEFAULT_DAILY_HISTORY_LIMIT,
+    )
+    if daily_history_limit < 0:
+        raise ConfigError("DAILY_HISTORY_LIMIT cannot be negative.")
 
     smtp = SmtpConfig(
         host=_clean_env_str(values.get("SMTP_HOST")),
@@ -553,9 +603,13 @@ def load_config(
         timezone=default_timezone,
         quiet_hours_start=quiet_start,
         quiet_hours_end=quiet_end,
-        daily_email_time=daily_email_time,
+        daily_email_times=daily_email_times,
         daily_email_days=daily_email_days,
         send_startup_email=send_startup_email,
+        error_alert_enabled=error_alert_enabled,
+        error_alert_threshold=error_alert_threshold,
+        error_alert_cooldown_seconds=error_alert_cooldown_seconds,
+        daily_history_limit=daily_history_limit,
         state_file=state_file,
         smtp=smtp,
     )

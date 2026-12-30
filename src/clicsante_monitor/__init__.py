@@ -5,7 +5,7 @@ __version__ = "0.1.0"
 from .client import AuthError, ClicSanteApiError, ClicSanteClient, RateLimitError
 from .config import AppConfig, SmtpConfig, TargetConfig, load_config, parse_booking_url
 from .monitor import CheckResult, check_target, format_result, month_windows, run_once, run_watch
-from .notifier import AvailabilityEvent, EmailNotifier, Notifier
+from .notifier import AvailabilityEvent, EmailDeliveryError, EmailNotifier, Notifier
 from .state import StateStore
 
 __all__ = [

@@ -198,6 +198,45 @@ def test_parse_weekdays_and_daily_email_config() -> None:
     assert cfg_startup.send_startup_email is True
 
 
+def test_parse_multiple_daily_times_and_error_alert_config() -> None:
+    cfg = load_config(
+        environ={
+            "CLICSANTE_ESTABLISHMENT_ID": "1234",
+            "CLICSANTE_SERVICE_ID": "999",
+            "DAILY_EMAIL_TIME": "19:00, 08:00, 19:00",
+            "DAILY_EMAIL_DAYS": "all",
+            "ERROR_ALERT_ENABLED": "true",
+            "ERROR_ALERT_THRESHOLD": "3",
+            "ERROR_ALERT_COOLDOWN_SECONDS": "7200",
+            "DAILY_HISTORY_LIMIT": "40",
+        }
+    )
+    assert cfg.daily_email_times == (time(8, 0), time(19, 0))
+    assert cfg.daily_email_time == time(8, 0)
+    assert cfg.daily_email_days == (0, 1, 2, 3, 4, 5, 6)
+    assert cfg.error_alert_enabled is True
+    assert cfg.error_alert_threshold == 3
+    assert cfg.error_alert_cooldown_seconds == 7200
+    assert cfg.daily_history_limit == 40
+
+    with pytest.raises(ConfigError):
+        load_config(
+            environ={
+                "CLICSANTE_ESTABLISHMENT_ID": "1234",
+                "CLICSANTE_SERVICE_ID": "999",
+                "ERROR_ALERT_THRESHOLD": "0",
+            }
+        )
+    with pytest.raises(ConfigError):
+        load_config(
+            environ={
+                "CLICSANTE_ESTABLISHMENT_ID": "1234",
+                "CLICSANTE_SERVICE_ID": "999",
+                "ERROR_ALERT_COOLDOWN_SECONDS": "60",
+            }
+        )
+
+
 def test_load_config_strips_docker_env_file_quotes() -> None:
     cfg = load_config(
         environ={

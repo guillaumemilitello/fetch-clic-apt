@@ -14,6 +14,10 @@ from zoneinfo import ZoneInfo
 from .config import SmtpConfig
 
 
+class EmailDeliveryError(RuntimeError):
+    """Raised when sending an email via SMTP fails."""
+
+
 @dataclass(frozen=True)
 class AvailabilityEvent:
     """Payload emitted when new bookable dates appear."""
@@ -44,6 +48,8 @@ class Notifier(Protocol):
         results: Sequence[Any],
         plain_snapshot: str,
         sent_at: str,
+        history: Sequence[dict[str, Any]] = (),
+        history_limit: int = 50,
     ) -> None:
         """Send a scheduled daily status email across all monitored schedules."""
 
@@ -54,6 +60,27 @@ class Notifier(Protocol):
         sent_at: str,
     ) -> None:
         """Send a startup status email to confirm the monitor is running."""
+
+    def send_error_alert(
+        self,
+        *,
+        error_summary: str,
+        consecutive_errors: int,
+        status_code: int | None,
+        failed_at: str,
+        next_retry_seconds: int,
+    ) -> None:
+        """Send an alert email when fetching fails or may be blocked."""
+
+    def send_recovery_alert(
+        self,
+        *,
+        recovered_at: str,
+        error_alert_count: int,
+        results: Sequence[Any],
+        plain_snapshot: str,
+    ) -> None:
+        """Send a recovery email after polling succeeds following an error alert."""
 
 
 def _format_local_slot(raw: str | None, timezone_name: str) -> str:
@@ -226,6 +253,131 @@ def _build_snapshot_cards_html(results: Sequence[Any]) -> str:
     return "".join(cards)
 
 
+def _select_history_entries(
+    history: Sequence[dict[str, Any]],
+    limit: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return selected history entries (all errors + latest up to limit) and omitted count."""
+    if not history or limit <= 0:
+        return [], 0
+    if len(history) <= limit:
+        return list(history), 0
+
+    recent_indices = set(range(len(history) - limit, len(history)))
+    selected = [
+        entry
+        for idx, entry in enumerate(history)
+        if idx in recent_indices or not entry.get("ok", True)
+    ]
+    omitted = len(history) - len(selected)
+    return selected, max(omitted, 0)
+
+
+def _format_history_time(raw: str | None) -> str:
+    if not raw:
+        return "?"
+    try:
+        return datetime.fromisoformat(raw).strftime("%m-%d %H:%M")
+    except ValueError:
+        return str(raw)[:16]
+
+
+def _build_history_section_plain(
+    history: Sequence[dict[str, Any]],
+    limit: int,
+) -> list[str]:
+    if not history:
+        return []
+    ok_count = sum(1 for e in history if e.get("ok", True))
+    err_count = len(history) - ok_count
+    lines = [
+        "",
+        f"Check history: {ok_count}/{len(history)} OK, {err_count} failed",
+    ]
+    selected, omitted = _select_history_entries(history, limit)
+    if omitted:
+        lines.append(f"  (... {omitted} earlier check(s) omitted; all errors shown)")
+    for e in selected:
+        ts = _format_history_time(e.get("at"))
+        status = "OK " if e.get("ok", True) else "ERR"
+        counts = f"avail={e.get('avail', 0)} upc={e.get('upc', 0)} full={e.get('full', 0)}"
+        extra = f" | {e['err']}" if e.get("err") else ""
+        lines.append(f"  {ts}  {status}  {counts}{extra}")
+    return lines
+
+
+def _build_history_section_html(
+    history: Sequence[dict[str, Any]],
+    limit: int,
+) -> str:
+    if not history:
+        return ""
+    ok_count = sum(1 for e in history if e.get("ok", True))
+    err_count = len(history) - ok_count
+    summary_bg = "#fef2f2" if err_count else "#f0fdf4"
+    summary_fg = "#991b1b" if err_count else "#166534"
+    summary_border = "#fecaca" if err_count else "#bbf7d0"
+
+    selected, omitted = _select_history_entries(history, limit)
+    rows: list[str] = []
+    for e in selected:
+        ok = bool(e.get("ok", True))
+        ts = html.escape(_format_history_time(e.get("at")))
+        badge = (
+            '<span style="display:inline-block;padding:1px 6px;border-radius:999px;'
+            'background:#dcfce7;color:#166534;font-size:10px;font-weight:700;">OK</span>'
+            if ok
+            else '<span style="display:inline-block;padding:1px 6px;border-radius:999px;'
+            'background:#fee2e2;color:#991b1b;font-size:10px;font-weight:700;">ERR</span>'
+        )
+        detail = (
+            f"Avail: {int(e.get('avail', 0))} &middot; "
+            f"Upc: {int(e.get('upc', 0))} &middot; "
+            f"Full: {int(e.get('full', 0))}"
+        )
+        if e.get("err"):
+            detail += f'<div style="color:#991b1b;margin-top:2px;">{html.escape(str(e["err"]))}</div>'
+        rows.append(
+            '<tr>'
+            f'<td style="padding:5px 8px;border-top:1px solid #f3f4f6;font-size:11px;'
+            f'color:#374151;white-space:nowrap;vertical-align:top;">{ts}</td>'
+            f'<td style="padding:5px 6px;border-top:1px solid #f3f4f6;vertical-align:top;">{badge}</td>'
+            f'<td style="padding:5px 8px;border-top:1px solid #f3f4f6;font-size:11px;'
+            f'color:#4b5563;vertical-align:top;">{detail}</td>'
+            '</tr>'
+        )
+
+    omitted_note = (
+        f'<div style="font-size:11px;color:#6b7280;margin:6px 0 4px;">'
+        f'Showing latest {len(selected)} check(s) ({omitted} earlier OK check(s) omitted; all errors shown).</div>'
+        if omitted
+        else ""
+    )
+    table_html = (
+        '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
+        'style="border-collapse:collapse;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;">'
+        '<tr style="background:#f9fafb;">'
+        '<th style="text-align:left;padding:6px 8px;font-size:11px;color:#6b7280;font-weight:600;">Time</th>'
+        '<th style="text-align:left;padding:6px 6px;font-size:11px;color:#6b7280;font-weight:600;">Status</th>'
+        '<th style="text-align:left;padding:6px 8px;font-size:11px;color:#6b7280;font-weight:600;">Details</th>'
+        '</tr>'
+        + "".join(rows)
+        + '</table>'
+    ) if rows else ""
+
+    return (
+        '<div style="margin-top:16px;">'
+        f'<div style="padding:9px 12px;border-radius:8px;background:{summary_bg};'
+        f'border:1px solid {summary_border};color:{summary_fg};font-size:12px;'
+        f'font-weight:600;margin-bottom:8px;">'
+        f'Monitor health: {ok_count}/{len(history)} checks OK &middot; {err_count} failed'
+        '</div>'
+        + omitted_note
+        + table_html
+        + '</div>'
+    )
+
+
 class EmailNotifier:
     """Multipart plain-text + HTML SMTP email notifier using Python stdlib."""
 
@@ -244,11 +396,11 @@ class EmailNotifier:
 
     def _send(self, message: EmailMessage) -> None:
         if not self.config.enabled:
-            raise RuntimeError(
+            raise EmailDeliveryError(
                 "SMTP email is not configured. Set SMTP_HOST, EMAIL_FROM, and EMAIL_TO in .env."
             )
         if self.config.username and not self.config.password:
-            raise RuntimeError(
+            raise EmailDeliveryError(
                 "SMTP_PASSWORD is empty. Add your SMTP password or App Password in .env "
                 "to authenticate outgoing email."
             )
@@ -276,7 +428,7 @@ class EmailNotifier:
                     smtp.login(self.config.username, self.config.password)
                 smtp.send_message(message)
         except (smtplib.SMTPException, OSError) as exc:
-            raise RuntimeError(
+            raise EmailDeliveryError(
                 f"SMTP error sending email via {self.config.host}:{self.config.port}: {exc}"
             ) from exc
 
@@ -360,6 +512,8 @@ class EmailNotifier:
         heading: str,
         intro_verb: str,
         footer: str,
+        history: Sequence[dict[str, Any]] = (),
+        history_limit: int = 50,
     ) -> None:
         available_count = sum(1 for r in results if r.available_dates)
         day_label = sent_at[:10]
@@ -375,12 +529,18 @@ class EmailNotifier:
             "",
             plain_snapshot,
         ]
+        plain_lines.extend(_build_history_section_plain(history, history_limit))
+
         intro = (
             '<p style="margin:0 0 16px;font-size:14px;color:#374151;line-height:1.5;">'
             f"{html.escape(intro_verb)} across <strong>{len(results)}</strong> "
             f"monitored schedule(s) at {html.escape(sent_at)}.</p>"
         )
-        content_html = intro + _build_snapshot_cards_html(results)
+        content_html = (
+            intro
+            + _build_snapshot_cards_html(results)
+            + _build_history_section_html(history, history_limit)
+        )
         html_body = _wrap_html_email(
             title=heading,
             subtitle=day_label,
@@ -395,6 +555,8 @@ class EmailNotifier:
         results: Sequence[Any],
         plain_snapshot: str,
         sent_at: str,
+        history: Sequence[dict[str, Any]] = (),
+        history_limit: int = 50,
     ) -> None:
         """Send a scheduled daily status email across all monitored schedules."""
         self._send_summary(
@@ -404,9 +566,11 @@ class EmailNotifier:
             subject_prefix="Daily summary",
             heading="Clic Santé — Daily Summary",
             intro_verb="Scheduled status check",
+            history=history,
+            history_limit=history_limit,
             footer=(
-                "You receive this scheduled summary so you know the monitor is running. "
-                "Immediate alerts still fire whenever new bookable dates appear."
+                "You receive this scheduled summary so you know the monitor is running "
+                "and not blocked. Immediate alerts still fire whenever new bookable dates appear."
             ),
         )
 
@@ -427,5 +591,97 @@ class EmailNotifier:
             footer=(
                 "Sent once at startup to confirm the monitor and email alerts are working. "
                 "Immediate alerts fire whenever new bookable dates appear."
+            ),
+        )
+
+    def send_error_alert(
+        self,
+        *,
+        error_summary: str,
+        consecutive_errors: int,
+        status_code: int | None,
+        failed_at: str,
+        next_retry_seconds: int,
+    ) -> None:
+        """Send an alert email when fetching fails or may be blocked."""
+        if status_code in {401, 403}:
+            subject = f"[Clic Santé] Alert: Possibly blocked (HTTP {status_code})"
+            hint = (
+                "Clic Santé rejected the request (HTTP 401/403). This can mean the IP is "
+                "temporarily blocked or API authorization requirements changed."
+            )
+        elif status_code == 429:
+            subject = "[Clic Santé] Alert: Rate limited (HTTP 429)"
+            hint = (
+                "Clic Santé rate-limited the monitor (HTTP 429). Polling is automatically "
+                "backing off; consider increasing POLL_INTERVAL_SECONDS if this repeats."
+            )
+        else:
+            subject = f"[Clic Santé] Alert: Fetch failing ({consecutive_errors} consecutive error(s))"
+            hint = (
+                "Multiple consecutive fetch attempts failed. This could be a temporary "
+                "network/DNS outage or an upstream API issue."
+            )
+
+        plain_lines = [
+            f"Clic Santé monitor encountered a fetch issue at {failed_at}.",
+            "",
+            hint,
+            "",
+            f"Consecutive errors: {consecutive_errors}",
+            f"HTTP status:        {status_code if status_code is not None else 'N/A'}",
+            f"Next retry in:      {next_retry_seconds}s",
+            f"Error detail:       {error_summary}",
+        ]
+        content_html = (
+            f'<p style="margin:0 0 14px;font-size:14px;color:#374151;line-height:1.5;">'
+            f'{html.escape(hint)}</p>'
+            '<table role="presentation" cellpadding="0" cellspacing="0" width="100%" '
+            'style="border-collapse:collapse;border:1px solid #fecaca;border-radius:8px;'
+            'background:#fef2f2;margin-bottom:12px;">'
+            f'<tr><td style="padding:8px 12px;font-size:12px;font-weight:600;color:#7f1d1d;width:140px;">Time</td>'
+            f'<td style="padding:8px 12px;font-size:12px;color:#7f1d1d;">{html.escape(failed_at)}</td></tr>'
+            f'<tr><td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;font-weight:600;color:#7f1d1d;">Consecutive errors</td>'
+            f'<td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;color:#7f1d1d;">{consecutive_errors}</td></tr>'
+            f'<tr><td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;font-weight:600;color:#7f1d1d;">HTTP status</td>'
+            f'<td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;color:#7f1d1d;">'
+            f'{html.escape(str(status_code) if status_code is not None else "N/A")}</td></tr>'
+            f'<tr><td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;font-weight:600;color:#7f1d1d;">Next retry</td>'
+            f'<td style="padding:8px 12px;border-top:1px solid #fecaca;font-size:12px;color:#7f1d1d;">{next_retry_seconds}s</td></tr>'
+            '</table>'
+            '<div style="padding:10px 12px;background:#f9fafb;border:1px solid #e5e7eb;'
+            f'border-radius:8px;font-family:monospace;font-size:12px;color:#111827;word-break:break-word;">'
+            f'{html.escape(error_summary)}</div>'
+        )
+        html_body = _wrap_html_email(
+            title="Clic Santé — Fetch Error Alert",
+            subtitle=f"{consecutive_errors} consecutive failure(s)",
+            accent="#b91c1c",
+            content_html=content_html,
+            footer=(
+                "Error alerts are rate-limited by ERROR_ALERT_COOLDOWN_SECONDS. "
+                "You will receive a recovery email once polling succeeds again."
+            ),
+        )
+        self._send(self._build_message(subject, "\n".join(plain_lines), html_body))
+
+    def send_recovery_alert(
+        self,
+        *,
+        recovered_at: str,
+        error_alert_count: int,
+        results: Sequence[Any],
+        plain_snapshot: str,
+    ) -> None:
+        """Send a recovery email after polling succeeds following an error alert."""
+        self._send_summary(
+            results=results,
+            plain_snapshot=plain_snapshot,
+            sent_at=recovered_at,
+            subject_prefix="Monitor recovered",
+            heading="Clic Santé — Monitor Recovered",
+            intro_verb=f"Polling recovered after {error_alert_count} error alert(s); status check",
+            footer=(
+                "Everything is healthy again. Immediate alerts fire whenever new bookable dates appear."
             ),
         )

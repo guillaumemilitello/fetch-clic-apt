@@ -13,9 +13,9 @@ from zoneinfo import ZoneInfo
 
 _WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
-from .client import ClicSanteApiError, ClicSanteClient, RateLimitError
+from .client import AuthError, ClicSanteApiError, ClicSanteClient, RateLimitError
 from .config import AppConfig, MIN_POLL_INTERVAL_SECONDS, TargetConfig
-from .notifier import AvailabilityEvent, Notifier
+from .notifier import AvailabilityEvent, EmailDeliveryError, Notifier
 from .state import StateStore
 
 
@@ -178,7 +178,7 @@ def should_send_daily_email(
     daily_days: tuple[int, ...],
     last_sent_date: str | None,
 ) -> bool:
-    """Return True if the scheduled daily summary email is due right now."""
+    """Return True if a single scheduled daily summary email is due right now."""
     if daily_time is None or not daily_days:
         return False
     if now.weekday() not in daily_days:
@@ -186,6 +186,58 @@ def should_send_daily_email(
     if now.time() < daily_time:
         return False
     return last_sent_date != now.date().isoformat()
+
+
+def due_daily_email_slot(
+    now: datetime,
+    daily_times: tuple[dt_time, ...],
+    daily_days: tuple[int, ...],
+    sent_slots: list[str],
+    legacy_last_date: str | None = None,
+) -> str | None:
+    """Return the latest due unsent slot key ('YYYY-MM-DD@HH:MM'), or None."""
+    if not daily_times or not daily_days:
+        return None
+    if now.weekday() not in daily_days:
+        return None
+
+    day_iso = now.date().isoformat()
+    due_times = [t for t in sorted(daily_times) if now.time() >= t]
+    if not due_times:
+        return None
+
+    latest_slot = f"{day_iso}@{due_times[-1].strftime('%H:%M')}"
+    if latest_slot in sent_slots:
+        return None
+    # Backward compatibility with older state files that only tracked last_daily_email_date
+    if len(daily_times) == 1 and legacy_last_date == day_iso:
+        return None
+    return latest_slot
+
+
+def should_send_error_alert(
+    now: datetime,
+    *,
+    consecutive_errors: int,
+    status_code: int | None,
+    threshold: int,
+    cooldown_seconds: int,
+    last_alert_at_iso: str | None,
+) -> bool:
+    """Return True if a fetch-error/block alert email should be sent now."""
+    immediate = status_code in {401, 403}
+    if not immediate and consecutive_errors < threshold:
+        return False
+    if not last_alert_at_iso:
+        return True
+    try:
+        last_at = datetime.fromisoformat(last_alert_at_iso)
+    except ValueError:
+        return True
+    elapsed = (
+        now.astimezone(dt_timezone.utc) - last_at.astimezone(dt_timezone.utc)
+    ).total_seconds()
+    return elapsed >= cooldown_seconds
 
 
 def adjust_delay_for_quiet_hours(
@@ -366,16 +418,22 @@ def run_watch(
         else ""
     )
     daily_desc = (
-        f", daily={config.daily_email_time.strftime('%H:%M')} "
+        f", daily={','.join(t.strftime('%H:%M') for t in config.daily_email_times)} "
         f"({_format_weekday_names(config.daily_email_days)})"
-        if config.daily_email_time
+        if config.daily_email_times
         else ""
     )
     startup_desc = ", startup_email=on" if config.send_startup_email else ""
+    error_desc = (
+        f", error_alerts=on(threshold={config.error_alert_threshold},"
+        f"cooldown={config.error_alert_cooldown_seconds}s)"
+        if config.error_alert_enabled
+        else ", error_alerts=off"
+    )
     output(
         f"Starting Clic Santé monitor for {len(config.targets)} target(s) "
         f"(interval={base_interval}s, jitter=±{config.poll_jitter_seconds}s"
-        f"{quiet_desc}{daily_desc}{startup_desc})."
+        f"{quiet_desc}{daily_desc}{startup_desc}{error_desc})."
     )
     startup_email_pending = config.send_startup_email and notifier is not None
 
@@ -416,6 +474,42 @@ def run_watch(
                 delay += random.randint(-config.poll_jitter_seconds, config.poll_jitter_seconds)
             delay = max(delay, MIN_POLL_INTERVAL_SECONDS)
 
+            def _handle_fetch_failure(exc: Exception, status_code: int | None, next_delay: int) -> None:
+                fail_now = get_now()
+                fail_iso = fail_now.isoformat(timespec="seconds")
+                state.record_check(
+                    checked_at=fail_iso,
+                    ok=False,
+                    targets_ok=0,
+                    targets_failed=len(config.targets),
+                    error=str(exc),
+                )
+                state.save()
+                if notifier is None or not config.error_alert_enabled:
+                    return
+                _, last_alert_at, _ = state.get_error_alert_state()
+                if should_send_error_alert(
+                    fail_now,
+                    consecutive_errors=consecutive_errors,
+                    status_code=status_code,
+                    threshold=config.error_alert_threshold,
+                    cooldown_seconds=config.error_alert_cooldown_seconds,
+                    last_alert_at_iso=last_alert_at,
+                ):
+                    try:
+                        notifier.send_error_alert(
+                            error_summary=str(exc),
+                            consecutive_errors=consecutive_errors,
+                            status_code=status_code,
+                            failed_at=fail_iso,
+                            next_retry_seconds=next_delay,
+                        )
+                        state.record_error_alert_sent(fail_iso)
+                        state.save()
+                        output(f"  -> Fetch error alert email sent ({fail_iso}).")
+                    except Exception as mail_exc:
+                        output(f"  -> Could not send error alert email: {mail_exc}")
+
             try:
                 results, _ = run_once(
                     config,
@@ -426,41 +520,83 @@ def run_watch(
                     continue_on_error=True,
                 )
                 consecutive_errors = 0
+                check_now = get_now()
+                check_iso = check_now.isoformat(timespec="seconds")
+                state.record_check(
+                    checked_at=check_iso,
+                    ok=True,
+                    targets_ok=len(results),
+                    targets_failed=max(len(config.targets) - len(results), 0),
+                    available_count=sum(len(r.available_dates) for r in results),
+                    upcoming_count=sum(len(r.upcoming_dates) for r in results),
+                    full_count=sum(len(r.full_dates) for r in results),
+                )
+                state.save()
+
                 if notifier is not None:
-                    check_now = get_now()
-                    daily_due = should_send_daily_email(
+                    plain_snapshot = "\n\n".join(format_result(r) for r in results)
+                    in_error, _, err_alert_count = state.get_error_alert_state()
+                    if in_error:
+                        notifier.send_recovery_alert(
+                            recovered_at=check_iso,
+                            error_alert_count=err_alert_count,
+                            results=results,
+                            plain_snapshot=plain_snapshot,
+                        )
+                        state.clear_error_alert_state()
+                        state.save()
+                        output(f"  -> Recovery email sent ({check_iso}).")
+
+                    due_slot = due_daily_email_slot(
                         check_now,
-                        config.daily_email_time,
+                        config.daily_email_times,
                         config.daily_email_days,
-                        state.get_last_daily_email_date(),
+                        state.get_sent_daily_slots(),
+                        legacy_last_date=state.get_last_daily_email_date(),
                     )
-                    if daily_due:
-                        plain_snapshot = "\n\n".join(format_result(r) for r in results)
-                        sent_at = check_now.isoformat(timespec="seconds")
-                        notifier.send_daily_summary(results, plain_snapshot, sent_at)
-                        state.set_last_daily_email_date(check_now.date().isoformat())
+                    if due_slot is not None:
+                        since_iso = state.get_last_daily_summary_at()
+                        history = state.get_check_history(since_iso=since_iso)
+                        notifier.send_daily_summary(
+                            results,
+                            plain_snapshot,
+                            check_iso,
+                            history=history,
+                            history_limit=config.daily_history_limit,
+                        )
+                        state.record_daily_slot(due_slot, check_iso)
                         state.save()
                         startup_email_pending = False
-                        output(f"  -> Daily summary email sent ({check_now.date().isoformat()}).")
+                        output(f"  -> Daily summary email sent ({due_slot}).")
                     elif startup_email_pending:
-                        plain_snapshot = "\n\n".join(format_result(r) for r in results)
-                        sent_at = check_now.isoformat(timespec="seconds")
-                        notifier.send_startup_summary(results, plain_snapshot, sent_at)
+                        notifier.send_startup_summary(results, plain_snapshot, check_iso)
                         startup_email_pending = False
-                        output(f"  -> Startup status email sent ({sent_at}).")
+                        output(f"  -> Startup status email sent ({check_iso}).")
+            except EmailDeliveryError as exc:
+                consecutive_errors += 1
+                delay = min(base_interval * (2**consecutive_errors), 3600)
+                output(f"Email delivery error: {exc} Retrying in {delay}s.")
+            except AuthError as exc:
+                consecutive_errors += 1
+                delay = min(base_interval * (2**consecutive_errors), 3600)
+                output(f"Auth/block error: {exc} Retrying in {delay}s.")
+                _handle_fetch_failure(exc, exc.status_code, delay)
             except RateLimitError as exc:
                 consecutive_errors += 1
                 backoff = min(base_interval * (2**consecutive_errors), 3600)
                 delay = max(exc.retry_after or 0, backoff)
                 output(f"Rate limited: {exc} Backing off for {delay}s.")
+                _handle_fetch_failure(exc, 429, delay)
             except ClicSanteApiError as exc:
                 consecutive_errors += 1
                 delay = min(base_interval * (2**consecutive_errors), 3600)
                 output(f"API error: {exc} Retrying in {delay}s.")
+                _handle_fetch_failure(exc, exc.status_code, delay)
             except Exception as exc:
                 consecutive_errors += 1
                 delay = min(base_interval * (2**consecutive_errors), 3600)
                 output(f"Unexpected error: {exc} Retrying in {delay}s.")
+                _handle_fetch_failure(exc, None, delay)
 
             if stop_event.is_set() or (max_cycles is not None and cycles >= max_cycles):
                 break

@@ -18,12 +18,14 @@ from clicsante_monitor.config import AppConfig, SmtpConfig, TargetConfig
 from clicsante_monitor.monitor import (
     adjust_delay_for_quiet_hours,
     check_target,
+    due_daily_email_slot,
     format_result,
     is_in_quiet_hours,
     month_windows,
     run_once,
     run_watch,
     should_send_daily_email,
+    should_send_error_alert,
 )
 from clicsante_monitor.notifier import AvailabilityEvent, EmailNotifier
 from clicsante_monitor.state import StateStore
@@ -437,6 +439,7 @@ def test_run_watch_skips_fetch_during_quiet_hours(tmp_path: Path) -> None:
         [
             datetime(2027, 1, 10, 2, 30, tzinfo=timezone.utc),  # inside quiet hours -> sleep
             datetime(2027, 1, 10, 5, 0, tzinfo=timezone.utc),   # outside quiet hours -> fetch
+            datetime(2027, 1, 10, 5, 0, tzinfo=timezone.utc),   # timestamp for check history
         ]
     )
     slept: list[float] = []
@@ -486,7 +489,7 @@ def test_run_watch_sends_daily_summary_once(tmp_path: Path) -> None:
         poll_interval_seconds=1200,
         poll_jitter_seconds=0,
         timezone="UTC",
-        daily_email_time=time(19, 0),
+        daily_email_times=(time(19, 0),),
         daily_email_days=(0, 1, 2, 3, 4),
         state_file=tmp_path / "state.json",
     )
@@ -518,6 +521,7 @@ def test_run_watch_sends_daily_summary_once(tmp_path: Path) -> None:
 
     assert notifier.send_daily_summary.call_count == 1
     assert state.get_last_daily_email_date() == "2027-01-11"
+    assert state.get_sent_daily_slots() == ["2027-01-11@19:00"]
 
 
 def test_email_notifier_daily_summary_format() -> None:
@@ -670,7 +674,7 @@ def test_run_watch_sends_startup_email_once_and_avoids_daily_duplicate(tmp_path:
         poll_interval_seconds=1200,
         poll_jitter_seconds=0,
         timezone="UTC",
-        daily_email_time=time(19, 0),
+        daily_email_times=(time(19, 0),),
         daily_email_days=(0, 1, 2, 3, 4),
         send_startup_email=True,
         state_file=tmp_path / "state1.json",
@@ -696,7 +700,7 @@ def test_run_watch_sends_startup_email_once_and_avoids_daily_duplicate(tmp_path:
         poll_interval_seconds=1200,
         poll_jitter_seconds=0,
         timezone="UTC",
-        daily_email_time=time(19, 0),
+        daily_email_times=(time(19, 0),),
         daily_email_days=(0, 1, 2, 3, 4),
         send_startup_email=True,
         state_file=tmp_path / "state2.json",
@@ -754,3 +758,139 @@ def test_email_notifier_startup_summary_format() -> None:
         html_body = sent_msg.get_body(preferencelist=("html",)).get_content()
         assert "Monitor Started" in html_body
         assert "Full (1)" in html_body
+
+
+def test_due_daily_email_slot_supports_multiple_times() -> None:
+    times = (time(8, 0), time(19, 0))
+    weekdays = (0, 1, 2, 3, 4)
+    mon_0759 = datetime(2027, 1, 11, 7, 59, tzinfo=timezone.utc)
+    mon_0805 = datetime(2027, 1, 11, 8, 5, tzinfo=timezone.utc)
+    mon_1905 = datetime(2027, 1, 11, 19, 5, tzinfo=timezone.utc)
+
+    assert due_daily_email_slot(mon_0759, times, weekdays, []) is None
+    assert due_daily_email_slot(mon_0805, times, weekdays, []) == "2027-01-11@08:00"
+    assert due_daily_email_slot(mon_0805, times, weekdays, ["2027-01-11@08:00"]) is None
+    assert due_daily_email_slot(mon_1905, times, weekdays, ["2027-01-11@08:00"]) == "2027-01-11@19:00"
+    assert due_daily_email_slot(mon_1905, times, weekdays, ["2027-01-11@19:00"]) is None
+
+
+def test_error_alert_threshold_block_cooldown_and_recovery(tmp_path: Path) -> None:
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    config = AppConfig(
+        targets=(target,),
+        poll_interval_seconds=1200,
+        poll_jitter_seconds=0,
+        timezone="UTC",
+        error_alert_enabled=True,
+        error_alert_threshold=2,
+        error_alert_cooldown_seconds=14400,
+        state_file=tmp_path / "state.json",
+    )
+    state = StateStore(config.state_file)
+    notifier = MagicMock()
+
+    # Immediate on 403, respects cooldown
+    t0 = datetime(2027, 1, 11, 10, 0, tzinfo=timezone.utc)
+    assert should_send_error_alert(
+        t0,
+        consecutive_errors=1,
+        status_code=403,
+        threshold=2,
+        cooldown_seconds=14400,
+        last_alert_at_iso=None,
+    ) is True
+    assert should_send_error_alert(
+        t0,
+        consecutive_errors=1,
+        status_code=500,
+        threshold=2,
+        cooldown_seconds=14400,
+        last_alert_at_iso=None,
+    ) is False
+    assert should_send_error_alert(
+        datetime(2027, 1, 11, 11, 0, tzinfo=timezone.utc),
+        consecutive_errors=3,
+        status_code=403,
+        threshold=2,
+        cooldown_seconds=14400,
+        last_alert_at_iso=t0.isoformat(timespec="seconds"),
+    ) is False
+
+    # End-to-end watch: 403 triggers error alert, then success triggers recovery alert
+    client = MagicMock(spec=ClicSanteClient)
+    client.get_establishment.side_effect = [
+        AuthError("Forbidden", status_code=403),
+        {"name": "Example Clinic"},
+    ]
+    client.get_places.return_value = [{"id": 5678}]
+    client.get_services.return_value = [{"id": 999999, "name_en": "Example Service"}]
+    client.get_first_availability.return_value = None
+    client.get_public_schedule.return_value = {
+        "availabilities": [],
+        "daysComplete": [],
+        "upcomingAvailabilities": [],
+        "pastAvailabilities": [],
+    }
+    now_vals = iter(
+        [
+            datetime(2027, 1, 11, 10, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 11, 10, 0, tzinfo=timezone.utc),
+            datetime(2027, 1, 11, 10, 1, tzinfo=timezone.utc),
+            datetime(2027, 1, 11, 10, 40, tzinfo=timezone.utc),
+            datetime(2027, 1, 11, 10, 40, tzinfo=timezone.utc),
+        ]
+    )
+    run_watch(
+        config,
+        client,
+        state,
+        notifier,
+        output=lambda _: None,
+        sleep_fn=lambda _: None,
+        max_cycles=2,
+        now_fn=lambda: next(now_vals),
+    )
+
+    assert notifier.send_error_alert.call_count == 1
+    assert notifier.send_recovery_alert.call_count == 1
+    history = state.get_check_history()
+    assert len(history) == 2
+    assert history[0]["ok"] is False
+    assert history[1]["ok"] is True
+
+
+def test_daily_summary_includes_check_history_table() -> None:
+    smtp_cfg = SmtpConfig(
+        host="smtp.example.com",
+        port=587,
+        use_tls=True,
+        username="sender@example.com",
+        password="secret",
+        email_from="sender@example.com",
+        email_to=("dest@example.com",),
+    )
+    target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
+    sample_result = check_target(
+        FakeClient(schedules={}),
+        target,
+        today=date(2027, 1, 11),
+    )
+    history = [
+        {"at": "2027-01-11T09:00:00-05:00", "ok": True, "avail": 0, "upc": 1, "full": 5},
+        {"at": "2027-01-11T09:20:00-05:00", "ok": False, "avail": 0, "upc": 0, "full": 0, "err": "HTTP 429"},
+    ]
+    with patch("clicsante_monitor.notifier.smtplib.SMTP") as mock_smtp_cls:
+        smtp_instance = mock_smtp_cls.return_value.__enter__.return_value
+        EmailNotifier(smtp_cfg).send_daily_summary(
+            [sample_result],
+            format_result(sample_result),
+            "2027-01-11T19:00:00-05:00",
+            history=history,
+        )
+        sent_msg = smtp_instance.send_message.call_args.args[0]
+        plain_body = sent_msg.get_body(preferencelist=("plain",)).get_content()
+        html_body = sent_msg.get_body(preferencelist=("html",)).get_content()
+        assert "1/2 OK, 1 failed" in plain_body
+        assert "HTTP 429" in plain_body
+        assert "Monitor health: 1/2 checks OK" in html_body
+        assert "HTTP 429" in html_body
