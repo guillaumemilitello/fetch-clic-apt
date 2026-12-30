@@ -1,7 +1,7 @@
 services:
   clicsante-monitor:
     build: .
-    # To pull from GitHub Container Registry on your Synology NAS instead of building locally:
+    # To pull from GitHub Container Registry instead of building locally:
     # image: ghcr.io/<github-user>/<repo-name>:latest
     container_name: clicsante-monitor
     restart: unless-stopped

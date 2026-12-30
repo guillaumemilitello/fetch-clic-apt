@@ -5,7 +5,7 @@ A lightweight, generic, secret-safe **Python 3.12+** script to monitor appointme
 - **Manual checks (`--once`)** show the full picture: **Available**, **Upcoming**, **Full**, and **Earliest slot**.
 - **Automated alerts (`--watch` or scheduled `--once`)** email you **only** for new bookable dates (`availabilities`), never for `upcoming` or `full` dates.
 - **No secrets in Git:** Target booking URLs, API headers, and SMTP credentials live strictly in gitignored local files (`.env`, `targets.local.json`, `state.json`, `data/`).
-- **Synology NAS ready:** Includes a minimal `python:3.13-alpine` `Dockerfile` and `docker-compose.yml`.
+- **Docker ready:** Includes a minimal `python:3.13-alpine` `Dockerfile` and `docker-compose.yml`.
 
 ---
 
@@ -64,7 +64,7 @@ Included workflow: `.github/workflows/docker-publish.yml`.
 - Runs `pytest` on every push and pull request to `main`.
 - On pushes to `main` (and `v*` tags), builds and pushes a multi-arch (`linux/amd64`, `linux/arm64`) Alpine image to **GitHub Container Registry** (`ghcr.io/<owner>/<repo>:latest`) using the built-in `GITHUB_TOKEN` (zero extra secrets required).
 - `.dockerignore` ensures `.env`, `targets.local.json`, `state.json`, and `data/` are never included in the image.
-- On your Synology NAS, you can either build locally (`build: .`) or swap to `image: ghcr.io/<owner>/<repo>:latest` in `docker-compose.yml` (if the repo is private, log in via **Container Manager → Registry** using a GitHub PAT with `read:packages`).
+- On any Docker host, you can either build locally (`build: .`) or swap to `image: ghcr.io/<owner>/<repo>:latest` in `docker-compose.yml` (if the repo is private, run `docker login ghcr.io` using a GitHub PAT with `read:packages`).
 
 ### Monitoring multiple clinics/services
 
@@ -76,13 +76,11 @@ CLICSANTE_TARGETS_FILE=targets.local.json
 
 ---
 
-## Synology NAS Deployment (Container Manager / Docker)
+## Docker Compose Deployment
 
-1. Copy this folder (without `.venv/`) to your NAS, e.g., `/volume1/docker/clicsante-monitor/`.
+1. Copy this folder (without `.venv/`) to your server/host.
 2. Copy `.env.example` to `.env` in that folder and fill in your target URL and SMTP credentials.
-3. In **Synology Container Manager → Project → Create**, point to that folder (it detects `docker-compose.yml` automatically) and build/start the project.
-
-Or via SSH:
+3. Start the container with Docker Compose:
 
 ```bash
 docker compose up -d --build
