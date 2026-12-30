@@ -96,7 +96,14 @@ docker compose run --rm clicsante-monitor python check_availabilities.py --once
 docker compose run --rm clicsante-monitor python check_availabilities.py --test-notify
 ```
 
-If using `targets.local.json`, uncomment the read-only volume mount in `docker-compose.yml`.
+If using `targets.local.json`, uncomment the read-only volume mount in `docker-compose.yml`, or keep your mount in a gitignored `docker-compose.override.yml`:
+
+```yaml
+services:
+  clicsante-monitor:
+    volumes:
+      - ./targets.local.json:/app/targets.local.json:ro
+```
 
 ---
 
@@ -111,6 +118,6 @@ If using `targets.local.json`, uncomment the read-only volume mount in `docker-c
 
 ## Security & Polite Usage
 
-- **Never commit** `.env`, `targets.local.json`, `targets.json`, `state.json`, or `data/`. All are excluded in `.gitignore` and `.dockerignore`.
+- **Never commit** `.env`, `targets.local.json`, `targets.json`, `docker-compose.override.yml`, `state.json`, or `data/`. All are excluded in `.gitignore` and `.dockerignore`.
 - This tool is strictly read-only: it checks availability and sends alerts; it never automates booking or submits personal information.
-- Keep polling intervals polite (5–15+ minutes).
+- Keep polling intervals polite (5–20+ minutes).
