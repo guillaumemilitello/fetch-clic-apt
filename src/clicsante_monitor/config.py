@@ -254,8 +254,12 @@ class TargetConfig:
 
     @property
     def target_key(self) -> str:
-        """Stable key used for state deduplication."""
-        return f"{self.establishment_id}:{self.service_id}"
+        """Stable key used for state deduplication (scoped by places when specified)."""
+        base = f"{self.establishment_id}:{self.service_id}"
+        if self.places:
+            places_part = ",".join(str(p) for p in sorted(set(self.places)))
+            return f"{base}:{places_part}"
+        return base
 
     @property
     def clean_booking_url(self) -> str:

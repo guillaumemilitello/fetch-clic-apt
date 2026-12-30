@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -46,6 +47,9 @@ def _parse_retry_after(raw: str | None) -> int | None:
     return value if value > 0 else None
 
 
+DEFAULT_METADATA_TTL_SECONDS = 21600.0  # 6 hours
+
+
 class ClicSanteClient:
     """Read-only client for public Clic Santé establishment and schedule endpoints."""
 
@@ -56,10 +60,15 @@ class ClicSanteClient:
         product_header: str = "clicsante",
         base_url: str = DEFAULT_BASE_URL,
         timeout: int = 20,
+        metadata_ttl_seconds: float = DEFAULT_METADATA_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
         session: requests.Session | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.metadata_ttl_seconds = metadata_ttl_seconds
+        self._clock = clock
+        self._metadata_cache: dict[tuple[str, int], tuple[float, Any]] = {}
         self.session = session or requests.Session()
         self.session.headers.update(
             {
@@ -107,26 +116,77 @@ class ClicSanteClient:
         except ValueError as exc:
             raise ClicSanteApiError(f"Invalid JSON response from {path}.") from exc
 
+    def _get_cached_metadata(
+        self,
+        kind: str,
+        establishment_id: int,
+        loader: Callable[[], Any],
+    ) -> Any:
+        key = (kind, establishment_id)
+        now = self._clock()
+        if self.metadata_ttl_seconds > 0:
+            cached = self._metadata_cache.get(key)
+            if cached is not None and (now - cached[0]) < self.metadata_ttl_seconds:
+                return cached[1]
+        value = loader()
+        if self.metadata_ttl_seconds > 0:
+            self._metadata_cache[key] = (now, value)
+        return value
+
     def get_establishment(self, establishment_id: int) -> dict[str, Any]:
-        """Fetch establishment metadata and settings."""
-        data = self._get_json(
-            f"establishments/{establishment_id}",
-            params={"settings": "true"},
+        """Fetch establishment metadata and settings (cached in memory)."""
+        return self._get_cached_metadata(
+            "establishment",
+            establishment_id,
+            lambda: (
+                data
+                if isinstance(
+                    (
+                        data := self._get_json(
+                            f"establishments/{establishment_id}",
+                            params={"settings": "true"},
+                        )
+                    ),
+                    dict,
+                )
+                else {}
+            ),
         )
-        return data if isinstance(data, dict) else {}
 
     def get_places(self, establishment_id: int) -> list[dict[str, Any]]:
-        """Fetch all places associated with an establishment."""
-        data = self._get_json(f"establishments/{establishment_id}/places")
-        return data if isinstance(data, list) else []
+        """Fetch all places associated with an establishment (cached in memory)."""
+        return self._get_cached_metadata(
+            "places",
+            establishment_id,
+            lambda: (
+                data
+                if isinstance(
+                    (data := self._get_json(f"establishments/{establishment_id}/places")),
+                    list,
+                )
+                else []
+            ),
+        )
 
     def get_services(self, establishment_id: int) -> list[dict[str, Any]]:
-        """Fetch all services offered by an establishment."""
-        data = self._get_json(
-            f"establishments/{establishment_id}/services",
-            params={"settings": "true"},
+        """Fetch all services offered by an establishment (cached in memory)."""
+        return self._get_cached_metadata(
+            "services",
+            establishment_id,
+            lambda: (
+                data
+                if isinstance(
+                    (
+                        data := self._get_json(
+                            f"establishments/{establishment_id}/services",
+                            params={"settings": "true"},
+                        )
+                    ),
+                    list,
+                )
+                else []
+            ),
         )
-        return data if isinstance(data, list) else []
 
     def get_first_availability(
         self,

@@ -80,7 +80,7 @@ def test_load_config_single_target_from_env_file(tmp_path: Path) -> None:
     assert target.service_id == 999999
     assert target.places == (5678, 5679)
     assert target.months_ahead == 4
-    assert target.target_key == "1234:999999"
+    assert target.target_key == "1234:999999:5678,5679"
     assert cfg.smtp.enabled is True
     assert cfg.smtp.email_to == ("one@example.com", "two@example.com")
 
@@ -211,3 +211,17 @@ def test_load_config_strips_docker_env_file_quotes() -> None:
     assert cfg.smtp.host == "smtp.gmail.com"
     assert cfg.smtp.email_from == "Clic Santé Monitor <sender@example.com>"
     assert cfg.smtp.email_to == ("dest@example.com",)
+
+
+def test_target_key_scopes_by_sorted_places() -> None:
+    from clicsante_monitor.config import TargetConfig
+
+    no_places = TargetConfig(establishment_id=1234, service_id=999)
+    site_a = TargetConfig(establishment_id=1234, service_id=999, places=(20, 10))
+    site_a_reordered = TargetConfig(establishment_id=1234, service_id=999, places=(10, 20))
+    site_b = TargetConfig(establishment_id=1234, service_id=999, places=(30,))
+
+    assert no_places.target_key == "1234:999"
+    assert site_a.target_key == "1234:999:10,20"
+    assert site_a.target_key == site_a_reordered.target_key
+    assert site_a.target_key != site_b.target_key

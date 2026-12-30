@@ -233,6 +233,28 @@ def test_client_omits_filter_params_by_default() -> None:
     assert "filter3" not in first_params
 
 
+def test_client_caches_metadata_with_ttl() -> None:
+    now = [100.0]
+    session = MagicMock()
+    session.get.return_value = FakeResponse(200, {"id": 1234, "name": "Example Clinic"})
+    client = ClicSanteClient(
+        session=session,
+        metadata_ttl_seconds=60.0,
+        clock=lambda: now[0],
+    )
+
+    first = client.get_establishment(1234)
+    now[0] = 159.0
+    second = client.get_establishment(1234)
+    assert first == second
+    assert session.get.call_count == 1
+
+    # After TTL expires, refresh from API
+    now[0] = 160.0
+    client.get_establishment(1234)
+    assert session.get.call_count == 2
+
+
 def test_email_notifier_starttls_and_ssl() -> None:
     event = AvailabilityEvent(
         target_label="Example Clinic — Example Service",
