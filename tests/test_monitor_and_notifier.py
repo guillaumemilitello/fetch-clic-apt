@@ -322,6 +322,24 @@ def test_email_notifier_requires_password_when_username_set() -> None:
         EmailNotifier(smtp_missing_pw).send_test()
 
 
+def test_email_notifier_wraps_network_and_smtp_errors() -> None:
+    smtp_cfg = SmtpConfig(
+        host="smtp.example.com",
+        port=587,
+        use_tls=True,
+        username="sender@example.com",
+        password="secret",
+        email_from="sender@example.com",
+        email_to=("dest@example.com",),
+    )
+    with patch("clicsante_monitor.notifier.smtplib.SMTP", side_effect=OSError(-3, "Try again")):
+        with pytest.raises(
+            RuntimeError,
+            match=r"SMTP error sending email via smtp\.example\.com:587",
+        ):
+            EmailNotifier(smtp_cfg).send_test()
+
+
 def test_format_result_includes_all_buckets() -> None:
     target = TargetConfig(establishment_id=1234, service_id=999999, months_ahead=1)
     client = FakeClient(

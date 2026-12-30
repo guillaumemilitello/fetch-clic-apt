@@ -254,26 +254,31 @@ class EmailNotifier:
             )
 
         context = ssl.create_default_context()
-        if self.config.port == 465:
-            with smtplib.SMTP_SSL(
-                self.config.host,
-                self.config.port,
-                timeout=self.timeout,
-                context=context,
-            ) as smtp:
+        try:
+            if self.config.port == 465:
+                with smtplib.SMTP_SSL(
+                    self.config.host,
+                    self.config.port,
+                    timeout=self.timeout,
+                    context=context,
+                ) as smtp:
+                    if self.config.username:
+                        smtp.login(self.config.username, self.config.password)
+                    smtp.send_message(message)
+                return
+
+            with smtplib.SMTP(self.config.host, self.config.port, timeout=self.timeout) as smtp:
+                smtp.ehlo()
+                if self.config.use_tls:
+                    smtp.starttls(context=context)
+                    smtp.ehlo()
                 if self.config.username:
                     smtp.login(self.config.username, self.config.password)
                 smtp.send_message(message)
-            return
-
-        with smtplib.SMTP(self.config.host, self.config.port, timeout=self.timeout) as smtp:
-            smtp.ehlo()
-            if self.config.use_tls:
-                smtp.starttls(context=context)
-                smtp.ehlo()
-            if self.config.username:
-                smtp.login(self.config.username, self.config.password)
-            smtp.send_message(message)
+        except (smtplib.SMTPException, OSError) as exc:
+            raise RuntimeError(
+                f"SMTP error sending email via {self.config.host}:{self.config.port}: {exc}"
+            ) from exc
 
     def send_availability(self, event: AvailabilityEvent) -> None:
         """Send a formatted alert email for newly available dates."""
